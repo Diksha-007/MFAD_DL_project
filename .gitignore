@@ -1,28 +1,45 @@
-# Virtual Environments
-myenv/
-mfadenv/
-venv/
-env/
-.venv/
-*.egg-info/
-dist/
-build/
+# ═══════════════════════════════════════════════════════════════════════════
+# MFAD — Multi-Factor AI Deepfake Detection System
+# .gitignore — Repository cleanup rules
+# ═══════════════════════════════════════════════════════════════════════════
 
-# Python
+# ─────────────────────────────────────────────────────────────────────────
+# Python & Virtual Environments
+# ─────────────────────────────────────────────────────────────────────────
 __pycache__/
-report_agent/__pycache__/
-agents/__pycache__/
-fusion/__pycache__/
-preprocessing_metadata_agent/__pycache__/
-report_agent/__pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
+*.egg-info/
+dist/
+build/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
 *.egg
-checkpoints/
-# IDE & Editors
-.vscode/
+MANIFEST
+
+# Virtual environments
+myenv/
+mfadenv/
+venv/
+env/
+ENV/
+.venv/
+env.bak/
+venv.bak/
+
+# ─────────────────────────────────────────────────────────────────────────
+# IDE & Editor Configurations
+# ─────────────────────────────────────────────────────────────────────────
 .idea/
 *.swp
 *.swo
@@ -34,81 +51,158 @@ checkpoints/
 *.sublime-project
 *.sublime-workspace
 
-# Jupyter Notebooks
-.ipynb_checkpoints/
-*.ipynb_checksum
+# ─────────────────────────────────────────────────────────────────────────
+# LLM / AI Tool Configurations (keep structure, ignore cache)
+# ─────────────────────────────────────────────────────────────────────────
+.code-review-graph/
+.claude/
+.kiro/
+.cursor*
+.windsurf*
+.opencode.json
+.mcp.json
+AGENTS.md
+CLAUDE.md
+GEMINI.md
 
-# Model Files (Large - download on demand)
+
+# ─────────────────────────────────────────────────────────────────────────
+# Testing & Coverage
+# ─────────────────────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.hypothesis/
+
+# ─────────────────────────────────────────────────────────────────────────
+# Large Dataset Files (keep folder structure only)
+# ─────────────────────────────────────────────────────────────────────────
+dataset/**/*.jpg
+dataset/**/*.jpeg
+dataset/**/*.png
+dataset/**/*.mp4
+dataset/**/*.webp
+dataset/**/*.bmp
+!dataset/DATASET_SUMMARY.md
+dataset/samples/
+!dataset/samples/**/*
+
+# ─────────────────────────────────────────────────────────────────────────
+# Model Weights & Checkpoints (too large, download on demand)
+# Source code (freqnet_networks/) IS tracked; weights are not
+# ─────────────────────────────────────────────────────────────────────────
+models/*.pth
+models/*.pt
+models/*.ckpt
+models/*.bin
+models/*.safetensors
+models/*.onnx
+models/llava-1.5-7b/
+!models/freqnet_networks/
+checkpoints/**/*.pth
+checkpoints/**/*.pt
+checkpoints/**/*.pkl
+checkpoints/**/*.json
 shape_predictor_68_face_landmarks.dat
 shape_predictor_68_face_landmarks.dat.bz2
 *.pth
 *.pt
+*.ckpt
 *.bin
 *.safetensors
 *.onnx
-models/
 
-# Hugging Face Cache (models auto-download on first run)
+# Hugging Face Cache
 .cache/
 huggingface/
 hf_cache/
 
-# Project Outputs (generated - not source control)
-outputs/
-reports/
-results/
+# ─────────────────────────────────────────────────────────────────────────
+# Generated Output Files
+# ─────────────────────────────────────────────────────────────────────────
+outputs/**/*.json
+outputs/**/*.png
+outputs/**/*.jpg
+outputs/**/*.pdf
+reports/**/*.pdf
+results/**/*
 temp/
+temp_output/
 *.pdf
 
-# Test & Test Data
+# ─────────────────────────────────────────────────────────────────────────
+# Test & Temporary Directories
+# ─────────────────────────────────────────────────────────────────────────
 test_images/
+test_output/
 test_outputs/
-.pytest_cache/
-.coverage
-htmlcov/
-tests/.pytest_cache/
-dataset/
-!dataset/DATASET_SUMMARY.md
-!dataset/samples/
-!dataset/samples/**
-image.png
+small_dataset/
+preprocessing_metadata_agent/
 
+# ─────────────────────────────────────────────────────────────────────────
+# Evaluation Results (test CSVs, generated at runtime)
+# ─────────────────────────────────────────────────────────────────────────
+evaluation_results*.csv
+*.worker*.csv
+training.log
+
+# ─────────────────────────────────────────────────────────────────────────
+# Jupyter Notebooks
+# ─────────────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb_checksum
+*.ipynb
+
+# ─────────────────────────────────────────────────────────────────────────
 # Logs
+# ─────────────────────────────────────────────────────────────────────────
 *.log
-logs/
 *.log.*
+logs/
 
-# OS Files
+# ─────────────────────────────────────────────────────────────────────────
+# OS-Specific Files
+# ─────────────────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
 Thumbs.db
 *.bak
 *.tmp
 
-# Environment & Config
+# ─────────────────────────────────────────────────────────────────────────
+# Environment & Configuration
+# ─────────────────────────────────────────────────────────────────────────
 .env
 .env.local
+.env.*.local
 config.json.local
 config.*.json
 
-# Large Data Files
+# ─────────────────────────────────────────────────────────────────────────
+# Archive & Compressed Files
+# ─────────────────────────────────────────────────────────────────────────
 *.zip
 *.tar.gz
 *.tar.bz2
+*.bz2
+*.rar
+*.7z
+
+# ─────────────────────────────────────────────────────────────────────────
+# Data Files (except summaries)
+# ─────────────────────────────────────────────────────────────────────────
 *.csv
 *.tsv
 
-# Package Manager
+# ─────────────────────────────────────────────────────────────────────────
+# Package Manager Files
+# ─────────────────────────────────────────────────────────────────────────
 package-lock.json
 yarn.lock
 pip-log.txt
 pip-delete-this-directory.txt
-# Added by code-review-graph
-.code-review-graph/
-.claude/
-.kiro/
-.cursorrules
-.mcp.json
-.opencode.json
-.windsurfrules
-AGENTS.md
-CLAUDE.md
-GEMINI.md

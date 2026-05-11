@@ -74,56 +74,56 @@ graph TD
 
 ## 🔵 Real Datasets
 
-| Dataset | Parent | Train | Test | Total |
-|---------|--------|------:|-----:|------:|
-| `original` | FF++ | 8,543 | 2,211 | **10,754** |
-| `celeba` | CelebA | 162,079 | 40,520 | **202,599** |
-| `celebA-HQ_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** |
-| `Flickr-Faces-HQ_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** |
-| `deepdetect25` (real) | Custom | 48,815 | 11,377 | **60,192** |
-| `AttGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `BEGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `CramerGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `InfoMaxGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `MMDGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `RelGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `SNGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `STGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** |
-| `progan` (real) | GAN Zoo | 160 | 40 | **200** |
-| `stargan` (real) | GAN Zoo | 1,599 | 400 | **1,999** |
-| `whichfaceisreal` (real)| Extra | 800 | 200 | **1,000** |
-| `deepfake` (real) | Extra | 2,165 | 542 | **2,707** |
-| **Total Real** | | **251,361** | **64,090** | **315,451** |
+| Dataset | Parent | Train | Test | Total | Generator / Source |
+|---------|--------|------:|-----:|------:|:---|
+| `original` | FF++ | 8,543 | 2,211 | **10,754** | Real (Canon/Sony) |
+| `celeba` | CelebA | 162,079 | 40,520 | **202,599** | Real (Internet) |
+| `celebA-HQ_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** | Real (CelebA-HQ) |
+| `Flickr-Faces-HQ_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** | Real (FFHQ) |
+| `deepdetect25` (real) | Custom | 48,815 | 11,377 | **60,192** | Real (Mixed) |
+| `AttGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `BEGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `CramerGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `InfoMaxGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `MMDGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `RelGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `SNGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `STGAN` (real) | GAN Zoo | 1,600 | 400 | **2,000** | Real (CelebA) |
+| `progan` (real) | GAN Zoo | 160 | 40 | **200** | Real (CelebA) |
+| `stargan` (real) | GAN Zoo | 1,599 | 400 | **1,999** | Real (CelebA) |
+| `whichfaceisreal` (real)| Extra | 800 | 200 | **1,000** | Real (FFHQ) |
+| `deepfake` (real) | Extra | 2,165 | 542 | **2,707** | Real (FF++) |
+| **Total Real** | | **251,361** | **64,090** | **315,451** | |
 
 ## 🔴 Fake Datasets
 
-| Dataset | Parent | Train | Test | Total | Deepfake Type |
-|---------|--------|------:|-----:|------:|:---:|
-| `Deepfakes` | FF++ | 8,458 | 2,189 | **10,647** | Partial |
-| `Face2Face` | FF++ | 8,573 | 2,216 | **10,789** | Partial |
-| `FaceSwap` | FF++ | 6,928 | 1,766 | **8,694** | Partial |
-| `FaceShifter` | FF++ | 8,227 | 2,170 | **10,397** | Partial |
-| `NeuralTextures` | FF++ | 6,687 | 1,721 | **8,408** | Partial |
-| `DeepFakeDetection` | FF++/Google | 3,867 | 577 | **4,444** | Partial |
-| `100KFake_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** | Full |
-| `thispersondoesntexists_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** | Full |
-| `deepdetect25` (fake) | Custom | 41,594 | 10,399 | **51,993** | Mixed |
-| `stable_diffusion_512` | GitHub | 2,400 | 600 | **3,000** | Full (Diffusion) |
-| `stable_diffusion_768` | GitHub | 2,400 | 600 | **3,000** | Full (Diffusion) |
-| `stable_diffusion_1024`| GitHub | 2,400 | 600 | **3,000** | Full (Diffusion) |
-| `AttGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Attribute GAN |
-| `BEGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN |
-| `CramerGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN |
-| `InfoMaxGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN |
-| `MMDGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN |
-| `RelGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN |
-| `SNGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN |
-| `STGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Attribute GAN |
-| `progan` (fake) | GAN Zoo | 160 | 40 | **200** | Full GAN |
-| `stargan` (fake) | GAN Zoo | 1,599 | 400 | **1,999** | Multi-Domain |
-| `whichfaceisreal` (fake)| Extra | 800 | 200 | **1,000** | Full GAN |
-| `deepfake` (fake) | Extra | 2,158 | 540 | **2,698** | Partial Swap |
-| **Total Fake** | | **123,451** | **32,818** | **156,269** | |
+| Dataset | Parent | Train | Test | Total | Deepfake Type | Generator Model |
+|---------|--------|------:|-----:|------:|:---:|:---|
+| `Deepfakes` | FF++ | 8,458 | 2,189 | **10,647** | Partial | Autoencoder |
+| `Face2Face` | FF++ | 8,573 | 2,216 | **10,789** | Partial | Graphics/Neural |
+| `FaceSwap` | FF++ | 6,928 | 1,766 | **8,694** | Partial | Graphics (Swap) |
+| `FaceShifter` | FF++ | 8,227 | 2,170 | **10,397** | Partial | AEI-Net (GAN) |
+| `NeuralTextures` | FF++ | 6,687 | 1,721 | **8,408** | Partial | Neural Render |
+| `DeepFakeDetection` | FF++/Google | 3,867 | 577 | **4,444** | Partial | Various |
+| `100KFake_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** | Full | StyleGAN |
+| `thispersondoesntexists_10K` | Faces-HQ | 8,000 | 2,000 | **10,000** | Full | StyleGAN2 |
+| `deepdetect25` (fake) | Custom | 41,594 | 10,399 | **51,993** | Mixed | SD3 / Midjourney / DALL-E 3 |
+| `stable_diffusion_512` | GitHub | 2,400 | 600 | **3,000** | Full (Diffusion) | Stable Diffusion v1.4 |
+| `stable_diffusion_768` | GitHub | 2,400 | 600 | **3,000** | Full (Diffusion) | Stable Diffusion v2.1 |
+| `stable_diffusion_1024`| GitHub | 2,400 | 600 | **3,000** | Full (Diffusion) | SDXL 1.0 |
+| `AttGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Attribute GAN | AttGAN |
+| `BEGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN | BEGAN |
+| `CramerGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN | CramerGAN |
+| `InfoMaxGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN | InfoMaxGAN |
+| `MMDGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN | MMDGAN |
+| `RelGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN | RelGAN |
+| `SNGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Full GAN | SNGAN |
+| `STGAN` (fake) | GAN Zoo | 1,600 | 400 | **2,000** | Attribute GAN | STGAN |
+| `progan` (fake) | GAN Zoo | 160 | 40 | **200** | Full GAN | ProGAN |
+| `stargan` (fake) | GAN Zoo | 1,599 | 400 | **1,999** | Multi-Domain | StarGAN |
+| `whichfaceisreal` (fake)| Extra | 800 | 200 | **1,000** | Full GAN | StyleGAN |
+| `deepfake` (fake) | Extra | 2,158 | 540 | **2,698** | Partial Swap | Autoencoder |
+| **Total Fake** | | **123,451** | **32,818** | **156,269** | | |
 
 ---
 

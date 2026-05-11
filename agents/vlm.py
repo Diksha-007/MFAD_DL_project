@@ -37,18 +37,18 @@ EXECUTION ORDER (unchanged from CLIP version):
   4. Classify zones from cam_map → high_r, mid_r, low_r, zone_gan
   5. Compute anomaly_score
 
-Output keys (contracts.py VLM_KEYS — never change these):
+Input contract:
+  `run(prep: PreprocessingResult) -> VLMResult`
+
+Fields read from `prep`:
+  prep.image_path     — path to the original suspect image (Grad-CAM canvas)
+  prep.face_crop_path — 512x512 normalised face crop (EfficientNet-B4 input)
+
+Returned VLMResult fields:
   heatmap_path, vlm_caption, vlm_verdict, vlm_confidence,
   saliency_score, high_activation_regions, medium_activation_regions,
-  low_activation_regions, zone_gan_probability, anomaly_score
-
-Extra key (not in VLM_KEYS, passed to fusion as gan_artefact):
-  gan_probability  ← raw EfficientNet fake probability
-
-Depends on from ctx (produced by Agent 1 PreprocessingAgent):
-  ctx["image_path"]      — path to the original suspect image
-  ctx["face_bbox"]       — [x1, y1, x2, y2] face location in pixels
-  ctx["face_crop_path"]  — path to the cropped face image
+  low_activation_regions, zone_gan_probability, anomaly_score,
+  gan_probability  (raw EfficientNet fake probability — fused as gan_artefact)
 """
 
 import sys
@@ -67,7 +67,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
-from torchvision import transforms
+
+# LAZY LOAD: torchvision.transforms imported inside functions to avoid
+# concurrent import deadlock (_ModuleLock) when multiple agents run in parallel.
+# This is critical for 1-GPU or same-GPU batch execution.
 
 from transformers import LlavaProcessor, LlavaForConditionalGeneration
 
@@ -77,7 +80,7 @@ except ImportError:
     sys.exit("[VLMAgent] timm not found. Run: pip install timm")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from contracts import validate, VLM_KEYS
+from contracts import VLMResult, PreprocessingResult
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +92,37 @@ logger = logging.getLogger(__name__)
 LLAVA_MODEL_ID    = "llava-hf/llava-1.5-7b-hf"
 EFFICIENTNET_PATH = "models/efficientnet_b4_mfad_final.pth"
 EFFICIENTNET_SIZE = 380   # native resolution — must match training
+
+
+def _resolve_llava_source() -> str:
+    """
+    Resolve the source string handed to `from_pretrained()`.
+
+    Resolution order:
+      1. `LLAVA_LOCAL_PATH` env var, if it points at a directory.
+      2. `<project>/models/llava-1.5-7b/`, if present.
+      3. The HuggingFace model id `LLAVA_MODEL_ID` (triggers a download).
+
+    Use options (1) or (2) to avoid the ~14 GB HF download on every fresh
+    machine / cache wipe.
+    """
+    env_path = os.environ.get("LLAVA_LOCAL_PATH", "").strip()
+    if env_path and os.path.isdir(env_path):
+        logger.info("[VLMAgent] Using LLaVA from LLAVA_LOCAL_PATH=%s", env_path)
+        return env_path
+
+    project_dir   = Path(__file__).resolve().parent.parent
+    in_repo_path  = project_dir / "models" / "llava-1.5-7b"
+    if in_repo_path.is_dir():
+        logger.info("[VLMAgent] Using LLaVA from %s", in_repo_path)
+        return str(in_repo_path)
+
+    logger.info(
+        "[VLMAgent] No local LLaVA path found — falling back to HF id %s "
+        "(may trigger a 14 GB download on first run).",
+        LLAVA_MODEL_ID,
+    )
+    return LLAVA_MODEL_ID
 
 # Grad-CAM zone thresholds from §5.4 of reference report
 RED_THRESHOLD  = 0.8   # above → high_activation_regions
@@ -252,16 +286,28 @@ def _load_efficientnet() -> tuple:
 
 def _preprocess_for_efficientnet(face_crop_path: str) -> torch.Tensor:
     """
-    Load a face crop and prepare it as a normalised 380x380 tensor.
-    Matches the validation transform used during training exactly.
+    Load EfficientNet's pre-built 380×380 face crop and feed it through
+    ToTensor + ImageNet Normalize. No geometric ops here — preprocessing
+    has already replicated the full train_efficientnet.py val pipeline
+    (cv2 face crop with 25% pad → cv2.resize(512, LANCZOS4) → PIL
+    Resize(433, BILINEAR) → CenterCrop(380), saved losslessly as PNG).
+
+    A defensive BILINEAR fallback covers callers that pass an
+    arbitrary-size crop directly (e.g. unit tests).
     """
+    from torchvision import transforms
+    
+    img = Image.open(face_crop_path).convert("RGB")
+    if img.size != (EFFICIENTNET_SIZE, EFFICIENTNET_SIZE):
+        # Defensive: replicate val transform on the supplied crop.
+        oversize = int(EFFICIENTNET_SIZE * 1.14)
+        img = img.resize((oversize, oversize), Image.BILINEAR)
+        left = (oversize - EFFICIENTNET_SIZE) // 2
+        img = img.crop((left, left, left + EFFICIENTNET_SIZE, left + EFFICIENTNET_SIZE))
     transform = transforms.Compose([
-        transforms.Resize(int(EFFICIENTNET_SIZE * 1.14)),  # slight oversize
-        transforms.CenterCrop(EFFICIENTNET_SIZE),
         transforms.ToTensor(),
         transforms.Normalize(mean=_IMAGENET_MEAN, std=_IMAGENET_STD),
     ])
-    img = Image.open(face_crop_path).convert("RGB")
     return transform(img).unsqueeze(0)   # shape: (1, 3, 380, 380)
 
 
@@ -626,32 +672,89 @@ def _build_llava_prompt(zone_table: str, gan_probability: float) -> str:
 
 _llava_processor = None
 _llava_model     = None
+_llava_gpu       = None  # Track which GPU LLaVA is on
 
 
-def _load_llava() -> tuple:
+def _load_llava(target_gpu: str | None = None) -> tuple:
     """
     Load LLaVA-1.5-7b from HuggingFace. Cached after the first call.
     torch_dtype=float16 halves VRAM from ~28 GB to ~14 GB.
     low_cpu_mem_usage=True prevents OOM during model construction on CPU.
+    
+    Args:
+        target_gpu: Target device — "cuda:0", "cuda:1", "cpu", etc.
+                   If None, check MFAD_GPU env var (set by master_agent),
+                   then VLM_GPU, then default to "cuda:0".
     """
-    global _llava_processor, _llava_model
+    global _llava_processor, _llava_model, _llava_gpu
 
     if _llava_processor is None or _llava_model is None:
-        logger.info(
-            "[VLMAgent] Loading LLaVA-1.5-7b (%s) — first run downloads ~14 GB ...",
-            LLAVA_MODEL_ID,
-        )
-        _llava_processor = LlavaProcessor.from_pretrained(LLAVA_MODEL_ID)
+        source = _resolve_llava_source()
+        
+        # Determine target device — hierarchy: target_gpu > MFAD_GPU > VLM_GPU > cuda:0
+        if target_gpu is None:
+            mfad_gpu = os.environ.get("MFAD_GPU", "").strip()
+            if mfad_gpu:
+                try:
+                    gpu_id = int(mfad_gpu)
+                    target_gpu = "cpu" if gpu_id < 0 else f"cuda:{gpu_id}"
+                except ValueError:
+                    target_gpu = None
+            
+            if target_gpu is None:
+                vlm_gpu = os.environ.get("VLM_GPU", "").strip()
+                target_gpu = vlm_gpu if vlm_gpu else "cuda:0"
+        
+        _llava_gpu = target_gpu
+        
+        logger.info("[VLMAgent] Loading LLaVA-1.5-7b from %s → %s ...", source, target_gpu)
+        _llava_processor = LlavaProcessor.from_pretrained(source)
         _llava_model = LlavaForConditionalGeneration.from_pretrained(
-            LLAVA_MODEL_ID,
-            device_map={"": os.environ.get("VLM_GPU", "cuda:0")},
+            source,
+            device_map={"": target_gpu},
             torch_dtype=torch.float16,
             low_cpu_mem_usage=True,
         )
         _llava_model.eval()
-        logger.info("[VLMAgent] LLaVA-1.5-7b loaded.")
+        logger.info("[VLMAgent] LLaVA-1.5-7b loaded on %s.", target_gpu)
 
     return _llava_processor, _llava_model
+
+
+def _preload_llava_model(gpu_id: int | None = None):
+    """
+    Pre-load LLaVA-1.5-7b early (called from master_agent preprocess_node).
+    This saves 30-40 seconds during parallel execution and avoids
+    concurrent torchvision.transforms deadlock.
+    
+    Args:
+        gpu_id: GPU device ID to load LLaVA on.
+               - Non-negative: Load on that GPU (e.g., 0, 1, 2)
+               - -1 or None: Load on CPU
+    
+    Usage (in master_agent.py):
+        from agents.vlm import _preload_llava_model
+        _preload_llava_model(gpu_id=1)   # Load on GPU 1
+        _preload_llava_model(gpu_id=-1)  # Load on CPU
+        _preload_llava_model()           # Auto-detect from env
+    """
+    try:
+        # Determine target GPU
+        if gpu_id is None:
+            gpu_id = int(os.environ.get("MFAD_GPU", "-1"))
+        
+        if gpu_id >= 0:
+            target_gpu = f"cuda:{gpu_id}"
+            logger.info("[VLMAgent] Pre-loading LLaVA on GPU %d...", gpu_id)
+        else:
+            target_gpu = "cpu"
+            logger.info("[VLMAgent] Pre-loading LLaVA on CPU...")
+        
+        _load_llava(target_gpu=target_gpu)
+        logger.info("[VLMAgent] LLaVA pre-load successful on %s.", target_gpu)
+    except Exception as e:
+        logger.error("[VLMAgent] LLaVA pre-load failed: %s", e)
+        raise
 
 
 # =============================================================================
@@ -943,14 +1046,24 @@ class VLMAgent:
     Stateless — safe to call multiple times with different ctx dicts.
     """
 
-    def run(self, ctx: dict) -> dict:
-        image_path     = ctx.get("image_path", "")
-        face_crop_path = ctx.get("face_crop_path", "")
+    def run(self, prep: PreprocessingResult) -> VLMResult:
+        """
+        Run EfficientNet-B4 Grad-CAM + LLaVA-1.5-7b on the preprocessed image.
+
+        Inputs are read from the `prep` Pydantic:
+            prep.image_path           — original image (Grad-CAM canvas)
+            prep.face_crop_380_path   — 380×380 face crop (EfficientNet
+                                        input; also heat-map backdrop)
+            prep.face_crop_path       — legacy fallback when the 380 crop
+                                        is missing (older snapshots).
+        """
+        image_path     = prep.image_path
+        face_crop_path = prep.face_crop_380_path or prep.face_crop_path
 
         if not image_path or not Path(image_path).exists():
             return self._fallback("image_path missing or not found")
         if not face_crop_path or not Path(face_crop_path).exists():
-            return self._fallback("face_crop_path missing or not found")
+            return self._fallback("face crop missing or not found")
 
         # ── Step 1: EfficientNet-B4 Grad-CAM runs FIRST ───────────────────────
         # Must run before LLaVA so the heatmap exists when LLaVA needs it.
@@ -1024,40 +1137,39 @@ class VLMAgent:
             gradcam_is_placeholder=gradcam_is_placeholder,
         )
 
-        output = {
-            "heatmap_path":              heatmap_path,
-            "vlm_caption":               vlm_caption,
-            "vlm_verdict":               vlm_verdict,
-            "vlm_confidence":            round(vlm_confidence, 4),
-            "saliency_score":            round(saliency_score, 4),
-            "high_activation_regions":   high_r,
-            "medium_activation_regions": mid_r,
-            "low_activation_regions":    low_r,
-            "zone_gan_probability":      round(zone_gan, 4),
-            "anomaly_score":             anomaly_score,
-            "gan_probability":           round(gan_probability, 4),
-        }
-        validate(output, VLM_KEYS, "VLMAgent")
+        result = VLMResult(
+            heatmap_path=heatmap_path,
+            vlm_caption=vlm_caption,
+            vlm_verdict=vlm_verdict,
+            vlm_confidence=round(vlm_confidence, 4),
+            saliency_score=round(saliency_score, 4),
+            high_activation_regions=high_r,
+            medium_activation_regions=mid_r,
+            low_activation_regions=low_r,
+            zone_gan_probability=round(zone_gan, 4),
+            anomaly_score=anomaly_score,
+            gan_probability=round(gan_probability, 4),
+        )
 
         logger.info(
             "[VLMAgent] Done — verdict=%s  confidence=%.3f  gan_prob=%.4f  anomaly=%.4f",
             vlm_verdict, vlm_confidence, gan_probability, anomaly_score,
         )
-        return output
+        return result
 
-    def _fallback(self, reason: str) -> dict:
+    def _fallback(self, reason: str) -> VLMResult:
         logger.error("[VLMAgent] Fallback triggered: %s", reason)
-        return {
-            "heatmap_path":              "",
-            "vlm_caption":               f"[FALLBACK] {reason}",
-            "vlm_verdict":               "UNCERTAIN",
-            "vlm_confidence":            0.50,
-            "saliency_score":            0.50,
-            "high_activation_regions":   [],
-            "medium_activation_regions": [],
-            "low_activation_regions":    list(FACE_REGIONS.keys()),
-            "zone_gan_probability":      0.50,
-            "anomaly_score":             0.50,
-            "gan_probability":           0.50,
-            "error":                     reason,
-        }
+        return VLMResult(
+            heatmap_path="",
+            vlm_caption=f"[FALLBACK] {reason}",
+            vlm_verdict="UNCERTAIN",
+            vlm_confidence=0.50,
+            saliency_score=0.50,
+            high_activation_regions=[],
+            medium_activation_regions=[],
+            low_activation_regions=list(FACE_REGIONS.keys()),
+            zone_gan_probability=0.50,
+            anomaly_score=0.50,
+            gan_probability=0.50,
+            error=reason,
+        )

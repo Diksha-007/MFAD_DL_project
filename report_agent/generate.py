@@ -1,80 +1,48 @@
 """
-report_agent/generate.py — MFAD Multi-Factor AI Deepfake Detection System
-==========================================================================
-ReportGenerator agent — §8 Legal Certification + §9–§10 Analyst Declaration.
+report_agent/generate.py — MFAD Report Generator (Pydantic edition)
+====================================================================
+This is the FINAL agent in the pipeline. It is intentionally unaware of
+where its data comes from — its only input is a `MasterReport` Pydantic
+object handed over by `master_agent`.
 
-This is the FINAL agent in the pipeline. It receives the fully merged ctx dict
-from master_agent.py (all 7 agent outputs + Bayesian fusion result) and:
-
-  Step A — Generates a unique report ID and timestamp
-  Step B — Calls Mistral-7B via Ollama to write the narrative text sections
-  Step C — Calls build_report() from template.py to render the final PDF
-  Step D — Validates output and returns REPORT_KEYS dict to master_agent
-
-No models are trained here. Two tools are used:
-  1. ReportLab  — PDF drawing library (handled entirely in template.py)
-  2. Mistral-7B — Local LLM via Ollama for narrative text generation
-
-Dependencies:
-    pip install ollama reportlab
-
-Ollama one-time setup:
-    curl -fsSL https://ollama.com/install.sh | sh   (Mac / Linux)
-    Then download installer from https://ollama.com  (Windows)
-
-    ollama pull mistral      <- downloads ~4 GB once, never again
-    ollama serve             <- starts the local server (keep running)
+Steps
+─────
+  Step A — Adopt master.case_id as the report_id (single identifier).
+  Step B — Generate narrative text via Mistral / gpt-oss through Ollama.
+  Step C — Flatten the MasterReport into the flat ctx-dict that
+           `template.py` consumes, then call `build_report` to render PDF.
+  Step D — Return a `ReportResult` Pydantic.
 """
+
+from __future__ import annotations
 
 import datetime
 import os
 import sys
-import random
+from typing import Any, Dict
 
-# ── Path setup so imports work from anywhere ──────────────────
+# ── Path setup so imports work from anywhere ─────────────────────────────────
 _THIS_DIR    = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_DIR = os.path.dirname(_THIS_DIR)
 if _PROJECT_DIR not in sys.path:
     sys.path.insert(0, _PROJECT_DIR)
 
-from contracts import validate, REPORT_KEYS
+from contracts import MasterReport, ReportResult
 from report_agent.template import build_report
 
 
 # ══════════════════════════════════════════════════════════════
 #  OLLAMA NARRATIVE GENERATOR
-#  Calls Mistral-7B locally to produce the narrative sections.
-#  Falls back to empty string so template.py uses its auto-text.
 # ══════════════════════════════════════════════════════════════
 
-def _call_ollama(prompt: str, model: str = "gpt-oss:20b") -> str:
-    """
-    Send a prompt to Mistral-7B running locally via Ollama.
-
-    Args:
-        prompt: The full text prompt to send.
-        model:  Ollama model name. "mistral" is fine for this use case.
-
-    Returns:
-        The model's text response as a plain string.
-        Returns empty string if Ollama is not available.
-
-    How Ollama works under the hood:
-        - Ollama runs a local HTTP server on port 11434
-        - The 'ollama' Python library sends your prompt to that server
-        - The server runs Mistral-7B on your GPU (or CPU if no GPU)
-        - The response comes back as text
-        - Nothing leaves your machine — fully offline
-    """
+def _call_ollama(prompt: str, model: str = "mistral") -> str:
+    """Send a prompt to a local Ollama server. Returns "" if unavailable."""
     try:
-        import ollama  # pip install ollama
-
+        import ollama
         response = ollama.chat(
             model=model,
             messages=[
                 {
-                    # System message — sets the role and writing style
-                    # This is like giving instructions to the LLM before it starts
                     "role": "system",
                     "content": (
                         "You are a senior forensic analyst writing an official court-grade "
@@ -85,93 +53,64 @@ def _call_ollama(prompt: str, model: str = "gpt-oss:20b") -> str:
                         "Only write the requested paragraphs and nothing else."
                     ),
                 },
-                {
-                    # User message — the actual prompt with all the case data
-                    "role": "user",
-                    "content": prompt,
-                },
+                {"role": "user", "content": prompt},
             ],
         )
-
-        # The response comes back as a dict — extract the text
         return response["message"]["content"].strip()
-
     except ImportError:
-        # The ollama Python library is not installed
         print(
             "[ReportGenerator] WARNING: 'ollama' Python library is not installed.\n"
             "  Run:  pip install ollama\n"
             "  Falling back to auto-generated narrative text in template.py."
         )
         return ""
-
     except Exception as e:
-        # Ollama server not running, model not downloaded, GPU out of memory, etc.
         print(
             f"[ReportGenerator] WARNING: Ollama call failed — {e}\n"
             "  Make sure Ollama is running:  ollama serve\n"
-            "  Make sure model is pulled:    ollama pull mistral\n"
             "  Falling back to auto-generated narrative text in template.py."
         )
         return ""
 
 
-def _build_prompt(ctx: dict) -> str:
-    """
-    Build the full prompt that gets sent to Mistral-7B.
-
-    The key insight here: we inject ALL the real measurements from ctx
-    into the prompt so Mistral-7B writes about the ACTUAL findings of
-    THIS specific image — not a generic template.
-
-    Every number that goes into this prompt comes from the real agents.
-    The LLM turns those numbers into readable forensic English.
-    """
-
-    # Pull every key measurement from ctx
+def _build_prompt(ctx: Dict[str, Any]) -> str:
+    """Build the narrative prompt from the already-flattened ctx dict."""
     decision    = ctx.get("decision",                    "UNCERTAIN")
-    score       = float(ctx.get("final_score",           0.5))
-    ci          = ctx.get("confidence_interval",         [0.0, 1.0])
+    score       = float(ctx.get("final_score",           0.5) or 0.5)
+    ci          = ctx.get("confidence_interval",         [0.0, 1.0]) or [0.0, 1.0]
     per_mod     = ctx.get("per_module_scores",           {})
     report_id   = ctx.get("report_id",                   "—")
 
-    # §5.1 Geometry
     sym         = ctx.get("symmetry_index",              "N/A")
     jaw         = ctx.get("jaw_curvature_deg",           "N/A")
     ear         = ctx.get("ear_alignment_px",            "N/A")
     neck_bound  = ctx.get("neck_face_boundary",          "N/A")
 
-    # §5.2 Frequency (FreqNet)
-    freqnet_prob = float(ctx.get("freqnet_fake_probability", 0))
+    freqnet_prob = float(ctx.get("freqnet_fake_probability", 0) or 0)
 
-    # §5.3 Texture
-    jaw_emd     = ctx.get("jaw_emd",                     "N/A")
-    neck_emd    = ctx.get("neck_emd",                    "N/A")
-    cheek_emd   = ctx.get("cheek_emd",                   "N/A")
-    lbp         = ctx.get("lbp_uniformity",              "N/A")
-    seam        = ctx.get("seam_detected",               False)
+    npr_prob    = float(ctx.get("npr_fake_probability", 0) or 0)
+    tex_decision= "FAKE" if ctx.get("texture_is_fake") else "AUTHENTIC"
+    tex_note    = ctx.get("texture_analyst_note", "N/A")
+    tex_model   = ctx.get("texture_model_name", "NPR")
 
-    # §5.4 VLM
     vlm_verdict = ctx.get("vlm_verdict",                 "N/A")
-    vlm_conf    = float(ctx.get("vlm_confidence",        0))
+    vlm_conf    = float(ctx.get("vlm_confidence",        0) or 0)
     vlm_caption = ctx.get("vlm_caption",                 "N/A")
     saliency    = ctx.get("saliency_score",              "N/A")
 
-    # §5.5 Biological (single-image pupil/corneal geometry)
     pupil_biou   = ctx.get("pupil_biou",         "N/A")
     corneal_iou  = ctx.get("corneal_reflex_iou", "N/A")
     pupil_solid  = ctx.get("pupil_solidity",     "N/A")
     refl_count   = ctx.get("reflection_count",   "N/A")
+    bio_pred     = ctx.get("bio_prediction",     "N/A")
+    bio_lm       = ctx.get("bio_landmarks_found", True)
 
-    # §5.6 + §7 Metadata
     exif        = ctx.get("exif_camera_present",         False)
     ela         = ctx.get("ela_chi2",                    "N/A")
     prnu        = ctx.get("prnu_absent",                 False)
     jpeg_q      = ctx.get("jpeg_quantisation_anomaly",   False)
-    ref_verdict = ctx.get("reference_verdict",           "N/A")
-    cos_auth    = ctx.get("cosine_dist_authentic",       "N/A")
 
-    prompt = f"""
+    return f"""
 Write the forensic narrative for report {report_id}.
 
 CASE DATA:
@@ -191,12 +130,10 @@ Facial Geometry (§5.1):
 FreqNet Deepfake Detection (§5.2):
   FreqNet fake probability: {freqnet_prob * 100:.1f}%  [>50% = deepfake signal]
 
-Texture Consistency (§5.3):
-  Jaw boundary EMD: {jaw_emd}
-  Neck-to-face EMD: {neck_emd}
-  Cheek L/R EMD: {cheek_emd}
-  LBP uniformity: {lbp}
-  Seam detected: {seam}
+Texture Consistency (§5.3 — {tex_model}, Tan et al. CVPR 2024):
+  NPR fake probability: {npr_prob * 100:.1f}%  [≥50% = FAKE]
+  Decision: {tex_decision}
+  Analyst note: {tex_note}
 
 VLM Explainability (§5.4):
   LLaVA-1.5-7b verdict: {vlm_verdict}  [confidence: {vlm_conf * 100:.1f}%]
@@ -204,18 +141,18 @@ VLM Explainability (§5.4):
   LLaVA-1.5-7b caption: {vlm_caption}
 
 Biological Plausibility (§5.5 — single-image pupil/corneal geometry):
-  Pupil boundary IoU (BIoU): {pupil_biou}  [authentic above 0.55]
+  Landmarks detected: {bio_lm}  [if False, agent fell back without face mesh]
+  Pupil boundary IoU (BIoU avg): {pupil_biou}  [authentic above 0.55]
   Corneal reflection L/R IoU: {corneal_iou}  [authentic above 0.15]
   Pupil contour solidity: {pupil_solid}  [authentic above 0.90]
   Corneal reflection pixel count: {refl_count}  [authentic: >= 4]
+  Rule-based prediction: {bio_pred}  [agent's own real/fake call]
 
-Metadata and Reference Comparison (§5.6 + §7):
+Metadata (§5):
   EXIF camera metadata present: {exif}
   ELA chi-squared: {ela}
   PRNU camera fingerprint absent: {prnu}
   JPEG quantisation anomaly: {jpeg_q}
-  FaceNet cosine distance to authentic reference: {cos_auth}  [same person below 0.40]
-  Reference verdict: {ref_verdict}
 
 TASK:
 Write exactly two paragraphs as described below. No headings, no bullet points.
@@ -233,152 +170,236 @@ Reference specific module scores and measurements. 6 to 8 sentences.
 Write only the two paragraphs separated by one blank line. Nothing else.
 """.strip()
 
-    return prompt
 
+# ══════════════════════════════════════════════════════════════
+#  MASTER REPORT → FLAT CTX FOR TEMPLATE.PY
+# ══════════════════════════════════════════════════════════════
 
-def _generate_narrative(ctx: dict, model: str = "gpt-oss:20b") -> str:
+def _flatten_master(master: MasterReport) -> Dict[str, Any]:
     """
-    Generate narrative text for the report using Mistral-7B.
-
-    Args:
-        ctx:   Fully merged context dict.
-        model: Ollama model name to use.
-
-    Returns:
-        String containing the two narrative paragraphs.
-        Empty string if Ollama is unavailable (template.py handles fallback).
+    Flatten a MasterReport Pydantic into the flat ctx-dict that
+    `template.py` reads via `ctx.get("key")`. The flattening map is the
+    single source of truth for which Pydantic field becomes which template key.
     """
-    prompt = _build_prompt(ctx)
-    text   = _call_ollama(prompt, model=model)
-    return text
+    ctx: Dict[str, Any] = {}
+
+    # ── Preprocessing fields ──────────────────────────────────────────────
+    prep = master.preprocessing
+    if prep:
+        ctx.update({
+            "image_path":     prep.image_path,
+            "hash_sha256":    prep.hash_sha256,
+            "hash_md5":       prep.hash_md5,
+            "face_bbox":      prep.face_bbox,
+            "face_bboxes":    prep.face_bboxes,
+            "face_detected":  prep.face_detected,
+            "face_crop_path": prep.face_crop_path,
+            "normalized_path": prep.face_crop_path,   # template.py legacy alias
+            "image_dims":     prep.image_dims,
+            "ela_score":      prep.ela_score,
+            "icc_profile":    prep.icc_profile,
+            "landmarks_path": prep.landmarks_path,
+        })
+
+    # ── Geometry ──────────────────────────────────────────────────────────
+    geo = master.geometry
+    if geo:
+        ctx.update({
+            "symmetry_index":         geo.symmetry_index,
+            "jaw_curvature_deg":      geo.jaw_curvature_deg,
+            "ear_alignment_px":       geo.ear_alignment_px,
+            "philtrum_length_mm":     geo.philtrum_length_mm,
+            "interocular_dist_px":    geo.inter_ocular_dist,
+            "eye_aspect_ratio_l":     geo.eye_aspect_ratio_l,
+            "eye_aspect_ratio_r":     geo.eye_aspect_ratio_r,
+            "lip_thickness_ratio":    geo.lip_thickness_ratio,
+            "neck_face_boundary":     geo.neck_face_boundary,
+            "geometry_anomaly_score": geo.anomaly_score,
+            "overlay_image_path":     geo.overlay_image_path,
+        })
+
+    # ── Frequency (FreqNet) ───────────────────────────────────────────────
+    freq = master.frequency
+    if freq:
+        ctx.update({
+            "freqnet_fake_probability": freq.freqnet_fake_probability,
+            "frequency_anomaly_score":  freq.anomaly_score,
+        })
+
+    # ── Texture (NPR) ─────────────────────────────────────────────────────
+    tex = master.texture
+    if tex:
+        ctx.update({
+            "npr_fake_probability":     tex.npr_fake_probability,
+            "texture_fake_probability": tex.texture_fake_probability,
+            "texture_is_fake":          tex.is_fake,
+            "texture_model_name":       tex.model_name,
+            "texture_model_version":    tex.model_version,
+            "texture_inference_ms":     tex.inference_ms,
+            "texture_analyst_note":     tex.analyst_note,
+            "texture_anomaly_score":    tex.anomaly_score,
+        })
+
+    # ── VLM ────────────────────────────────────────────────────────────────
+    vlm = master.vlm
+    if vlm:
+        ctx.update({
+            "heatmap_path":              vlm.heatmap_path,
+            "vlm_caption":               vlm.vlm_caption,
+            "vlm_verdict":               vlm.vlm_verdict,
+            "vlm_confidence":            vlm.vlm_confidence,
+            "saliency_score":            vlm.saliency_score,
+            "high_activation_regions":   vlm.high_activation_regions,
+            "medium_activation_regions": vlm.medium_activation_regions,
+            "low_activation_regions":    vlm.low_activation_regions,
+            "zone_gan_probability":      vlm.zone_gan_probability,
+            "gan_probability":           getattr(vlm, "gan_probability", None),
+            "vlm_anomaly_score":         vlm.anomaly_score,
+        })
+
+    # ── Biological ────────────────────────────────────────────────────────
+    bio = master.biological
+    if bio:
+        ctx.update({
+            "pupil_biou":              bio.pupil_biou,
+            "corneal_reflex_iou":      bio.corneal_reflex_iou,
+            "pupil_solidity":          bio.pupil_solidity,
+            "reflection_count":        bio.reflection_count,
+            "biological_anomaly_score": bio.anomaly_score,
+            # additional fields produced by the agent that the report surfaces
+            "bio_prediction":          bio.prediction,
+            "bio_landmarks_found":     bio.landmarks_found,
+            "bio_biou_left":           bio.biou_left,
+            "bio_biou_right":          bio.biou_right,
+            "bio_avg_biou":            bio.avg_biou,
+            "bio_iou_reflect":         bio.iou_reflect,
+            "bio_convexity":           bio.convexity,
+            "bio_aspect":              bio.aspect,
+            "bio_hu1":                 bio.hu1,
+        })
+
+    # ── Metadata ──────────────────────────────────────────────────────────
+    meta = master.metadata
+    if meta:
+        ctx.update({
+            "exif_camera_present":       meta.exif_camera_present,
+            "exif_camera_make":          meta.exif_camera_make,
+            "exif_camera_model":         meta.exif_camera_model,
+            "exif_datetime_original":    meta.exif_datetime_original,
+            "exif_gps_present":          meta.exif_gps_present,
+            "software_tag":              meta.software_tag,
+            "software_flagged":          meta.software_flagged,
+            "ela_chi2":                  meta.ela_chi2,
+            "ela_map_path":              meta.ela_map_path,
+            "thumbnail_mismatch":        meta.thumbnail_mismatch,
+            "prnu_absent":               meta.prnu_absent,
+            "prnu_score":                meta.prnu_score,
+            "jpeg_quantisation_anomaly": meta.jpeg_quantisation_anomaly,
+            "metadata_anomaly_score":    meta.anomaly_score,
+        })
+
+    # ── Fusion ────────────────────────────────────────────────────────────
+    f = master.fusion
+    ctx.update({
+        "final_score":         f.final_score,
+        "confidence_interval": f.confidence_interval,
+        "decision":            f.decision,
+        "interpretation":      f.interpretation,
+        "per_module_scores":   f.per_module_scores,
+        "model_auc_roc":       f.model_auc_roc,
+        "false_positive_rate": f.false_positive_rate,
+        "calibration_ece":     f.calibration_ece,
+        "decision_threshold":  f.decision_threshold,
+    })
+
+    # ── Case admin ────────────────────────────────────────────────────────
+    ctx.update({
+        "case_id":      master.case_id,
+        "timestamp":    master.timestamp,
+        "analyst_name": master.analyst_name,
+        "errors":       master.errors,
+    })
+
+    return ctx
 
 
 # ══════════════════════════════════════════════════════════════
-#  REPORT ID GENERATOR
-#  Format:  DFA-{YYYY}-TC-{6-char uppercase hex}
-#  Example: DFA-2026-TC-A3F1B2
-# ══════════════════════════════════════════════════════════════
-
-def _new_report_id() -> str:
-    year   = datetime.datetime.now(datetime.timezone.utc).year
-    hex_id = "".join(random.choices("0123456789ABCDEF", k=6))
-    return f"DFA-{year}-TC-{hex_id}"
-
-
-# ══════════════════════════════════════════════════════════════
-#  REPORT GENERATOR AGENT
+#  REPORT GENERATOR
 # ══════════════════════════════════════════════════════════════
 
 class ReportGenerator:
     """
     Final agent in the MFAD pipeline.
-    Maps to: §8 Legal Certification + §9-§10 Analyst Declaration.
 
-    This agent takes no image input and runs no computer vision.
-    It is a pure orchestration agent:
-        - reads numbers from ctx
-        - sends them to Mistral-7B for narrative generation
-        - passes everything to template.py for PDF rendering
-        - returns the REPORT_KEYS contract to master_agent
-
-    Configuration:
-        Set ANALYST_NAME and LAB_ACCREDIT before deploying.
-        These will come from a config file in production.
-
-    Ollama requirement:
-        Mistral-7B must be running via Ollama for narrative generation.
-        If not available, the report still generates — template.py
-        produces auto-generated narrative text as fallback.
+    Public surface is exactly one method: `generate(master: MasterReport)`.
+    The agent has no awareness of the upstream agents — the Pydantic IS the
+    contract.
     """
 
-    # ── Deployment config ─────────────────────────────────────
-    # Change these to match your actual analyst and lab details.
     ANALYST_NAME  = "To be configured in deployment"
     LAB_ACCREDIT  = "MFAD Forensic AI Laboratory"
     REPORTS_DIR   = "reports"
-    OLLAMA_MODEL  = "gpt-oss:20b"   # Must match a model available on the local Ollama server
+    OLLAMA_MODEL  = "mistral"
 
+    # Verified standards: only entries that are publicly referenceable
+    # without registration or special permission, and whose scope actually
+    # applies to image-authentication forensics. NIST SP 800-101r1 was
+    # removed because its scope is mobile-device forensics.
     COMPLIANCE_STANDARDS = [
         "ISO/IEC 27037:2012",
         "SWGDE Best Practices 2023",
-        "NIST SP 800-101r1",
         "ACPO Good Practice Guide v5",
         "FRE Rule 702",
     ]
 
-    def generate(self, ctx: dict) -> dict:
-        """
-        Main entry point. Called by master_agent.py after all other agents complete.
-
-        This method is intentionally simple — it just orchestrates the three steps.
-        All the complexity lives in _generate_narrative() and build_report().
-
-        Args:
-            ctx: Fully merged context dict from master_agent.py.
-                 Contains every output key from every agent that ran before this.
-
-        Returns:
-            dict matching REPORT_KEYS contract.
-        """
-
-        # ── Step A: Generate report ID and timestamp ──────────
-        report_id   = _new_report_id()
-        generated   = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    def generate(self, master: MasterReport) -> ReportResult:
+        # ── Step A: identifiers ───────────────────────────────────────────
+        # case_id == report_id — single identifier across outputs/ and reports/
+        report_id = master.case_id
+        generated = datetime.datetime.now(datetime.timezone.utc).isoformat()
         os.makedirs(self.REPORTS_DIR, exist_ok=True)
         report_path = os.path.join(self.REPORTS_DIR, f"{report_id}.pdf")
 
         print(f"\n  [ReportGenerator] ─────────────────────────────────")
         print(f"  [ReportGenerator] Report ID  : {report_id}")
         print(f"  [ReportGenerator] Output     : {report_path}")
-        print(f"  [ReportGenerator] Decision   : {ctx.get('decision','—')}")
-        print(f"  [ReportGenerator] Final Score: {ctx.get('final_score','—')}")
+        print(f"  [ReportGenerator] Decision   : {master.fusion.decision}")
+        print(f"  [ReportGenerator] Final Score: {master.fusion.final_score}")
 
-        # ── Step B: Narrative text via Mistral-7B ─────────────
-        # This is the ONLY step that uses a language model.
-        # If Mistral is not available, narrative = "" and template.py
-        # generates the summary text automatically from the numbers.
-        print("  [ReportGenerator] Requesting narrative from Mistral-7B...")
-        narrative = _generate_narrative(ctx, model=self.OLLAMA_MODEL)
+        # ── Step B: flatten the Pydantic for template.py consumption ──────
+        ctx = _flatten_master(master)
+        ctx["report_id"]            = report_id
+        ctx["generated_at"]         = generated
+        ctx["analyst_name"]         = self.ANALYST_NAME
+        ctx["lab_accreditation"]    = self.LAB_ACCREDIT
+        ctx["compliance_standards"] = self.COMPLIANCE_STANDARDS
 
+        # ── Step C: narrative via Mistral / gpt-oss through Ollama ────────
+        # This is the SINGLE narrative generation call in the pipeline —
+        # master_agent no longer makes its own.
+        print("  [ReportGenerator] Requesting narrative from local LLM...")
+        narrative = _call_ollama(_build_prompt(ctx), model=self.OLLAMA_MODEL)
         if narrative:
-            print("  [ReportGenerator] Narrative generated by Mistral-7B.")
+            print("  [ReportGenerator] Narrative generated.")
         else:
             print("  [ReportGenerator] Using template.py auto-narrative (Ollama unavailable).")
+        ctx["narrative_text"] = narrative
 
-        # ── Step C: Render PDF via template.py ────────────────
-        # We copy ctx and add report metadata + narrative before passing to template.
-        # We copy (don't mutate) because master_agent.py still holds a reference to ctx.
-        ctx_for_pdf = dict(ctx)
-        ctx_for_pdf.update({
-            "report_id":            report_id,
-            "generated_at":         generated,
-            "analyst_name":         self.ANALYST_NAME,
-            "lab_accreditation":    self.LAB_ACCREDIT,
-            "compliance_standards": self.COMPLIANCE_STANDARDS,
-            "narrative_text":       narrative,  # empty string = template uses auto-text
-        })
-
+        # ── Step D: render PDF ────────────────────────────────────────────
         print("  [ReportGenerator] Rendering PDF with ReportLab...")
-        build_report(ctx_for_pdf, report_path)
+        build_report(ctx, report_path)
         print(f"  [ReportGenerator] PDF saved to: {report_path}")
 
-        # ── Step D: Verify integrity hash ─────────────────────
-        # Check that the SHA-256 hash recorded at intake is not empty or a stub value.
-        # In production this would re-hash the file and compare — for now we check
-        # that a real hash was recorded.
-        intake_hash   = ctx.get("hash_sha256", "")
+        # ── Step E: integrity check on the input hash ─────────────────────
+        intake_hash   = master.preprocessing.hash_sha256 if master.preprocessing else ""
         hash_verified = bool(intake_hash) and intake_hash != "stub_sha256_hash"
 
-        # ── Build and validate the output dict ────────────────
-        output = {
-            "report_path":          report_path,
-            "report_id":            report_id,
-            "generated_at":         generated,
-            "compliance_standards": self.COMPLIANCE_STANDARDS,
-            "analyst_name":         self.ANALYST_NAME,
-            "lab_accreditation":    self.LAB_ACCREDIT,
-            "hash_sha256_verified": hash_verified,
-        }
-
-        validate(output, REPORT_KEYS, "ReportGenerator")
-        return output
+        return ReportResult(
+            report_path=report_path,
+            report_id=report_id,
+            generated_at=generated,
+            compliance_standards=self.COMPLIANCE_STANDARDS,
+            analyst_name=self.ANALYST_NAME,
+            lab_accreditation=self.LAB_ACCREDIT,
+            hash_sha256_verified=hash_verified,
+        )

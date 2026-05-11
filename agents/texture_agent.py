@@ -23,7 +23,10 @@ Inference contract:
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import time
+import traceback
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -33,8 +36,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from torchvision import transforms
 from torchvision.models.resnet import Bottleneck
+
+# LAZY LOAD: torchvision.transforms imported inside methods to avoid
+# concurrent import deadlock (_ModuleLock) when multiple agents run in parallel.
+# This is critical for 1-GPU or same-GPU batch execution.
+
+# Pydantic contracts
+_PROJECT_DIR_FOR_CONTRACTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_DIR_FOR_CONTRACTS not in sys.path:
+    sys.path.insert(0, _PROJECT_DIR_FOR_CONTRACTS)
+from contracts import TextureResult, PreprocessingResult
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("texture_agent")
@@ -181,12 +193,6 @@ class TextureAgent:
     DECISION_THRESHOLD = 0.50
     INPUT_SIZE = 256
 
-    # NPR official preprocessing — ImageNet normalization
-    _NORMALIZE = transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225],
-    )
-
     def __init__(self, device: Optional[str] = None, weights_path: Optional[str] = None):
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -213,11 +219,27 @@ class TextureAgent:
         load_npr_state_dict(self.model, weights_path)
         self.model.eval()
 
+        # LAZY LOAD: Import transforms here (not at module level) to avoid
+        # concurrent deadlock when multiple agents run in parallel on same/overlapping GPUs.
+        from torchvision import transforms
+        
+        # NPR official preprocessing — ImageNet normalization
+        self._NORMALIZE = transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        )
+        
+        # Production path: the 256×256 face crop is produced once in
+        # preprocessing_agent. This transform applies pixel ops only.
         self._transform = transforms.Compose([
-            transforms.Resize((self.INPUT_SIZE, self.INPUT_SIZE)),
             transforms.ToTensor(),
             self._NORMALIZE,
         ])
+        # Eval-script fallback: only used when analyze() is called with a
+        # PIL/ndarray whose size != INPUT_SIZE (e.g. texture_agent_evaluator).
+        self._fallback_resize = transforms.Resize(
+            (self.INPUT_SIZE, self.INPUT_SIZE)
+        )
 
         log.info(
             "TextureAgent ready | device=%s | weights=%s",
@@ -235,49 +257,70 @@ class TextureAgent:
         notes: List[str] = []
         t0 = time.perf_counter()
 
-        if isinstance(image, np.ndarray):
-            if image.ndim == 3 and image.shape[2] == 3:
-                pil = Image.fromarray(image[..., ::-1] if image.dtype == np.uint8 else image).convert("RGB")
+        try:
+            if isinstance(image, np.ndarray):
+                if image.ndim == 3 and image.shape[2] == 3:
+                    pil = Image.fromarray(image[..., ::-1] if image.dtype == np.uint8 else image).convert("RGB")
+                else:
+                    pil = Image.fromarray(image).convert("RGB")
+            elif isinstance(image, Image.Image):
+                pil = image.convert("RGB")
             else:
-                pil = Image.fromarray(image).convert("RGB")
-        elif isinstance(image, Image.Image):
-            pil = image.convert("RGB")
-        else:
-            raise TypeError(f"Unsupported image type: {type(image)}")
+                raise TypeError(f"Unsupported image type: {type(image)}")
 
-        if face_box is not None:
-            try:
-                pil = pil.crop((face_box.x1, face_box.y1, face_box.x2, face_box.y2))
-            except Exception as e:
-                notes.append(f"face_box crop failed: {e}")
+            if face_box is not None:
+                try:
+                    pil = pil.crop((face_box.x1, face_box.y1, face_box.x2, face_box.y2))
+                except Exception as e:
+                    notes.append(f"face_box crop failed: {e}")
 
-        x = self._transform(pil).unsqueeze(0).to(self.device)
-        logit = self.model(x)
-        prob = torch.sigmoid(logit).item()
+            # Production path feeds an already-256 crop from preprocessing →
+            # this branch is a no-op. Eval scripts may pass arbitrary sizes.
+            if pil.size != (self.INPUT_SIZE, self.INPUT_SIZE):
+                pil = self._fallback_resize(pil)
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        is_fake = prob >= self.DECISION_THRESHOLD
+            x = self._transform(pil).unsqueeze(0).to(self.device)
+            logit = self.model(x)
+            prob = torch.sigmoid(logit).item()
 
-        if prob >= 0.85:
-            note = f"HIGH confidence FAKE (NPR p={prob:.3f})"
-        elif prob >= self.DECISION_THRESHOLD:
-            note = f"FAKE (NPR p={prob:.3f})"
-        elif prob >= 0.20:
-            note = f"BORDERLINE — likely AUTHENTIC (NPR p={prob:.3f})"
-        else:
-            note = f"AUTHENTIC (NPR p={prob:.3f})"
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            is_fake = prob >= self.DECISION_THRESHOLD
 
-        return TextureAnalysisResult(
-            npr_fake_probability=float(prob),
-            texture_fake_probability=float(prob),
-            is_fake=bool(is_fake),
-            anomaly_score=float(prob),
-            model_name="NPR",
-            model_version=self.MODEL_VERSION,
-            inference_ms=float(elapsed_ms),
-            analyst_note=note,
-            processing_notes=notes,
-        )
+            if prob >= 0.85:
+                note = f"HIGH confidence FAKE (NPR p={prob:.3f})"
+            elif prob >= self.DECISION_THRESHOLD:
+                note = f"FAKE (NPR p={prob:.3f})"
+            elif prob >= 0.20:
+                note = f"BORDERLINE — likely AUTHENTIC (NPR p={prob:.3f})"
+            else:
+                note = f"AUTHENTIC (NPR p={prob:.3f})"
+
+            return TextureAnalysisResult(
+                npr_fake_probability=float(prob),
+                texture_fake_probability=float(prob),
+                is_fake=bool(is_fake),
+                anomaly_score=float(prob),
+                model_name="NPR",
+                model_version=self.MODEL_VERSION,
+                inference_ms=float(elapsed_ms),
+                analyst_note=note,
+                processing_notes=notes,
+            )
+        except Exception as e:
+            log.warning("TextureAgent.analyze() error: %s", e)
+            # Return neutral assessment with anomaly_score matching probability for consistency
+            notes.append(f"analyze error: {e}")
+            return TextureAnalysisResult(
+                npr_fake_probability=0.5,
+                texture_fake_probability=0.5,
+                is_fake=False,
+                anomaly_score=0.5,  # Match probability
+                model_name="NPR",
+                model_version=self.MODEL_VERSION,
+                inference_ms=float((time.perf_counter() - t0) * 1000.0),
+                analyst_note=f"Analysis incomplete: {type(e).__name__}",
+                processing_notes=notes,
+            )
 
     @torch.no_grad()
     def predict_batch(self, batch: torch.Tensor) -> torch.Tensor:
@@ -287,7 +330,7 @@ class TextureAgent:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# LEGACY ENTRY POINT (master_agent compat)
+# PYDANTIC ENTRY POINT — consumed by master_agent
 # ═════════════════════════════════════════════════════════════════════════════
 
 _AGENT_SINGLETON: Optional[TextureAgent] = None
@@ -299,45 +342,51 @@ def _get_agent() -> TextureAgent:
     return _AGENT_SINGLETON
 
 
-def run(
-    image_path: Optional[str] = None,
-    image_bgr: Optional[np.ndarray] = None,
-    face_bbox: Optional[List[int]] = None,
-    **kwargs,
-) -> Dict:
-    """Legacy interface for master_agent."""
+def run(prep: PreprocessingResult) -> TextureResult:
+    """
+    Run the NPR texture detector on the preprocessed image.
+
+    Inputs:
+        prep.scene_256_path — preferred (original image LANCZOS-resized
+                              to 256×256). NPR was trained on a mix of
+                              face-cropped and scene-level sources, all
+                              forced to 256×256; scene-resize matches
+                              the dominant training condition.
+        prep.image_path + prep.face_bbox — legacy fallback for snapshots
+                              produced before multi-size preprocessing.
+    """
     try:
-        if image_path:
-            img = Image.open(image_path).convert("RGB")
-        elif image_bgr is not None:
-            img = Image.fromarray(image_bgr[..., ::-1]).convert("RGB")
+        if prep.scene_256_path and os.path.exists(prep.scene_256_path):
+            img = prep.load_scene_at(256)
+            result = _get_agent().analyze(img, face_box=None)
         else:
-            raise ValueError("Must provide image_path or image_bgr")
-
-        bbox = None
-        if face_bbox and len(face_bbox) == 4:
-            bbox = BoundingBox(
-                x1=int(face_bbox[0]), y1=int(face_bbox[1]),
-                x2=int(face_bbox[2]), y2=int(face_bbox[3]),
-            )
-
-        result = _get_agent().analyze(img, bbox)
-        return result.to_dict()
+            # Legacy fallback — the agent crops + resizes itself.
+            img = prep.load_image_pil()
+            bbox: Optional[BoundingBox] = None
+            if prep.face_bbox and len(prep.face_bbox) == 4:
+                bbox = BoundingBox(
+                    x1=int(prep.face_bbox[0]), y1=int(prep.face_bbox[1]),
+                    x2=int(prep.face_bbox[2]), y2=int(prep.face_bbox[3]),
+                )
+            result = _get_agent().analyze(img, bbox)
+        return TextureResult(**result.to_dict())
 
     except Exception as e:
         log.error("TextureAgent error: %s", e, exc_info=True)
-        return {
-            "npr_fake_probability": 0.5,
-            "texture_fake_probability": 0.5,
-            "is_fake": False,
-            "anomaly_score": 0.5,
-            "model_name": "NPR",
-            "model_version": TextureAgent.MODEL_VERSION,
-            "inference_ms": 0.0,
-            "analyst_note": f"Error: {e}",
-            "processing_notes": [str(e)],
-            "error": str(e),
-        }
+        # Return neutral probability 0.5 with anomaly_score matching (for reporting consistency)
+        neutral_prob = 0.5
+        return TextureResult(
+            npr_fake_probability=neutral_prob,
+            texture_fake_probability=neutral_prob,
+            is_fake=False,
+            anomaly_score=neutral_prob,  # Match probability for consistency
+            model_name="NPR",
+            model_version=TextureAgent.MODEL_VERSION,
+            inference_ms=0.0,
+            analyst_note=f"Error: {e}",
+            processing_notes=[str(e)],
+            error=f"{e}\n{traceback.format_exc()}",
+        )
 
 
 if __name__ == "__main__":

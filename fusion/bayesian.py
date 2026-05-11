@@ -28,8 +28,7 @@ Weights
 -------
 Sourced from published AUC values in contracts.py / §6 of reference report.
 geometry:     0.15  (§5.1)
-gan_artefact: 0.25  (§5.2 — FFT+SVM)
-frequency:    0.25  (§5.2 — FFT)
+frequency:    0.25  (§5.2 — FreqNet, the GAN-artefact / frequency-domain detector)
 texture:      0.20  (§5.3)
 vlm:          0.25  (§5.4)
 biological:   0.15  (§5.5)
@@ -240,8 +239,7 @@ def bayesian_fusion(
 
     Expected module keys (any subset is acceptable — missing modules
     are skipped with a debug log):
-        geometry, gan_artefact, frequency, texture,
-        vlm, biological, metadata
+        geometry, frequency, texture, vlm, biological, metadata
 
     Args:
         per_module_scores: dict of {module_name: anomaly_score (float 0-1)}
@@ -330,7 +328,6 @@ if __name__ == "__main__":
     # Example scores from reference case DFA-2025-TC-00471
     test_scores = {
         "geometry":     0.884,
-        "gan_artefact": 0.967,
         "frequency":    0.912,
         "texture":      0.895,
         "vlm":          0.931,

@@ -20,8 +20,12 @@
 # Model:  FreqNet (frequency-domain ResNet) — 4-class trained, binary used here
 # Weights: models/4-classes-freqnet-v2.pth
 #
-# Preprocessing (matches training pipeline from FreqNet-DeepfakeDetection repo):
-#   Resize(256) → CenterCrop(224) → ToTensor → Normalize(ImageNet mean/std)
+# Preprocessing:
+#   The 224×224 face crop is produced once in preprocessing_agent (square,
+#   reflection-padded, single LANCZOS resize). This agent does NOT do any
+#   geometric ops — it just ToTensor + Normalize and feeds the model. This
+#   eliminates the prior chain of double resampling + aspect-ratio
+#   distortion that frequency-domain models are particularly sensitive to.
 #
 # Device: auto-selects CUDA if available, otherwise CPU.
 # =============================================================================
@@ -37,6 +41,12 @@ import torch
 import torchvision.transforms as transforms
 from PIL import Image
 
+# Pydantic contracts
+_PROJECT_DIR_FOR_CONTRACTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_DIR_FOR_CONTRACTS not in sys.path:
+    sys.path.insert(0, _PROJECT_DIR_FOR_CONTRACTS)
+from contracts import FrequencyResult, PreprocessingResult
+
 log = logging.getLogger(__name__)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
@@ -50,10 +60,12 @@ if str(_FREQNET_PKG) not in sys.path:
     sys.path.insert(0, str(_FREQNET_PKG))
 
 
-# ── Preprocessing transform (identical to FreqNet training pipeline) ──────────
+# ── Preprocessing transform — pixel ops only ──────────────────────────────────
+# The 224×224 face crop is produced upstream in preprocessing_agent. This
+# transform applies ImageNet normalisation only; no Resize/CenterCrop here
+# (those used to chain on top of the upstream LANCZOS resize and introduce
+# aspect-ratio distortion + extra resampling).
 _TRANSFORM = transforms.Compose([
-    transforms.Resize((256, 256)),
-    transforms.CenterCrop(224),
     transforms.ToTensor(),
     transforms.Normalize(
         mean=[0.485, 0.456, 0.406],
@@ -105,44 +117,37 @@ _NULL_OUTPUT = {
 
 # ── Main entry point ──────────────────────────────────────────────────────────
 
-def run(input: dict) -> dict:
+def run(prep: PreprocessingResult) -> FrequencyResult:
     """
-    Run FreqNet inference on a single image.
+    Run FreqNet on the image already prepared by preprocessing.
 
-    Args:
-        input: dict with keys:
-            "path"           — str: path to original image (always required)
-            "face_crop_path" — str: path to face crop from preprocessing agent.
-                               If non-empty, this is used as the model input
-                               (important for FF++ and similar cropped datasets).
-                               If empty or absent, the raw image at "path" is used.
-
-    Returns:
-        dict with:
-            freqnet_fake_probability — float [0, 1]: P(fake)
-            anomaly_score            — float [0, 1]: same (for Bayesian fusion)
+    Inputs are read from `prep`:
+        prep.scene_224_path — primary (original image LANCZOS-resized to
+                              224×224; matches FreqNet's training-time
+                              scene-level input).
+        prep.image_path     — fallback when the scene resize is missing
+                              (older snapshots).
     """
-    # ── Select image path ─────────────────────────────────────────────────────
-    face_crop_path = input.get("face_crop_path", "")
-    raw_path       = input.get("path", "")
-
-    if face_crop_path and os.path.exists(face_crop_path):
-        image_path = face_crop_path
-        log.info("[FrequencyAgent] Using face crop: %s", image_path)
-    elif raw_path and os.path.exists(raw_path):
-        image_path = raw_path
-        log.info("[FrequencyAgent] Using raw image: %s", image_path)
-    else:
-        log.warning("[FrequencyAgent] No valid image path provided.")
-        return {**_NULL_OUTPUT, "error": "no_valid_image_path"}
-
-    # ── Load and preprocess image ─────────────────────────────────────────────
+    # ── Load image — 224 scene resize preferred ──────────────────────────
     try:
-        img = Image.open(image_path).convert("RGB")
+        if prep.scene_224_path and os.path.exists(prep.scene_224_path):
+            img = prep.load_scene_at(224)
+            log.info("[FrequencyAgent] Using 224 scene resize: %s",
+                     prep.scene_224_path)
+        elif prep.image_path and os.path.exists(prep.image_path):
+            from PIL import Image as _Image
+            img = _Image.open(prep.image_path).convert("RGB").resize(
+                (224, 224), _Image.LANCZOS)
+            log.info("[FrequencyAgent] Falling back to %s (resized to 224)",
+                     prep.image_path)
+        else:
+            log.warning("[FrequencyAgent] No valid image available.")
+            return FrequencyResult(error="no_valid_image_path")
+
         tensor = _TRANSFORM(img).unsqueeze(0)   # [1, 3, 224, 224]
     except Exception as exc:
         log.error("[FrequencyAgent] Image load failed: %s", exc)
-        return {**_NULL_OUTPUT, "error": f"image_load_failed: {exc}"}
+        return FrequencyResult(error=f"image_load_failed: {exc}")
 
     # ── Inference ─────────────────────────────────────────────────────────────
     try:
@@ -155,15 +160,15 @@ def run(input: dict) -> dict:
 
     except Exception as exc:
         log.error("[FrequencyAgent] Inference failed: %s", exc)
-        return {**_NULL_OUTPUT, "error": f"inference_failed: {exc}"}
+        return FrequencyResult(error=f"inference_failed: {exc}")
 
     prob = float(prob)
     log.info("[FrequencyAgent] freqnet_fake_probability=%.4f", prob)
 
-    return {
-        "freqnet_fake_probability": prob,
-        "anomaly_score":            prob,
-    }
+    return FrequencyResult(
+        freqnet_fake_probability=prob,
+        anomaly_score=prob,
+    )
 
 
 # ── Output validator (used by batch_run.py and contracts.py) ──────────────────
@@ -196,9 +201,15 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="FreqNet frequency agent test")
     parser.add_argument("image", help="Path to image file")
-    parser.add_argument("--face-crop", default="", help="Optional face crop path")
+    parser.add_argument("--scene-224", default="",
+                        help="Optional pre-resized 224×224 scene image; "
+                             "if omitted, the agent resizes `image` itself.")
     args = parser.parse_args()
 
-    result = run({"path": args.image, "face_crop_path": args.face_crop})
+    prep = PreprocessingResult(
+        image_path=args.image,
+        scene_224_path=args.scene_224,
+    )
+    result = run(prep)
     print(result)
-    print("VALID:", validate_output(result))
+    print("VALID:", validate_output(result.model_dump()))

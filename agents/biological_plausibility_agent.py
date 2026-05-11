@@ -304,6 +304,63 @@ def feature_vector(r):
     return [r["avg_biou"], r["iou_reflect"], r["solidity"],
             r["convexity"], r["aspect"], r["hu1"], r["reflection_count"]]
 
+
+# ============================================================================ #
+#  Pydantic entry point — consumed by master_agent
+# ============================================================================ #
+import sys as _sys
+_PROJECT_DIR_FOR_CONTRACTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_DIR_FOR_CONTRACTS not in _sys.path:
+    _sys.path.insert(0, _PROJECT_DIR_FOR_CONTRACTS)
+from contracts import BiologicalResult, PreprocessingResult
+
+
+def run(prep: PreprocessingResult) -> BiologicalResult:
+    """
+    Run pupil + corneal-reflection analysis on the preprocessed image.
+
+    The BGR frame (the form MediaPipe FaceMesh expects) is produced by
+    `prep.load_image_bgr()` so this agent does no image loading of its own.
+    """
+    try:
+        img = prep.load_image_bgr()
+    except FileNotFoundError as exc:
+        return BiologicalResult(error=str(exc))
+
+    face_mesh = make_face_mesh()
+    try:
+        raw = analyse_image(img, face_mesh, CFG)
+    finally:
+        face_mesh.close()
+
+    avg_biou   = float(raw.get("avg_biou", 0.5))
+    iou_ref    = float(raw.get("iou_reflect", 0.0))
+    solidity   = float(raw.get("solidity", 1.0))
+    refl_count = int(raw.get("reflection_count", 0))
+
+    # anomaly_score: fake → high score, real → low score
+    raw_score      = 0.6 * (1.0 - avg_biou) + 0.4 * max(0.0, 1.0 - iou_ref * 2)
+    anomaly_score  = float(min(1.0, max(0.0, raw_score)))
+
+    return BiologicalResult(
+        biou_left=float(raw.get("biou_left", 0.5)),
+        biou_right=float(raw.get("biou_right", 0.5)),
+        avg_biou=avg_biou,
+        iou_reflect=iou_ref,
+        solidity=solidity,
+        convexity=float(raw.get("convexity", 1.0)),
+        aspect=float(raw.get("aspect", 1.0)),
+        hu1=float(raw.get("hu1", 0.0)),
+        landmarks_found=bool(raw.get("landmarks_found", False)),
+        prediction=raw.get("prediction", "real"),
+        # contracts-aligned views (round to 4 dp for the report)
+        pupil_biou=round(avg_biou, 4),
+        corneal_reflex_iou=round(iou_ref, 4),
+        pupil_solidity=round(solidity, 4),
+        reflection_count=refl_count,
+        anomaly_score=round(anomaly_score, 4),
+    )
+
 # ------------------------------------------------------------------ dataset
 EXTENSIONS={".jpg",".jpeg",".png",".webp",".bmp"}
 def load_image_paths(folder, max_n=None):

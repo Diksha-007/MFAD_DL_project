@@ -371,6 +371,7 @@ def print_metrics(results: List[dict]) -> None:
 # =============================================================================
 
 def main() -> None:
+    global FAKE_THRESHOLD
     parser = argparse.ArgumentParser(
         description="Test EfficientNet-B4 deepfake detector",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -404,7 +405,6 @@ Examples:
                         help=f"P(fake) threshold for FAKE verdict (default: {FAKE_THRESHOLD})")
     args = parser.parse_args()
 
-    global FAKE_THRESHOLD
     FAKE_THRESHOLD = args.threshold
 
     # Device

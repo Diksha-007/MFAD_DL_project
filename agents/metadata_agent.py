@@ -49,6 +49,13 @@ from PIL import Image, ImageChops, ImageFilter
 from langchain.tools import BaseTool
 from pydantic import BaseModel, Field
 
+# Pydantic contracts for the typed entry point
+import sys as _sys
+_PROJECT_DIR_FOR_CONTRACTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_DIR_FOR_CONTRACTS not in _sys.path:
+    _sys.path.insert(0, _PROJECT_DIR_FOR_CONTRACTS)
+from contracts import MetadataResult, PreprocessingResult
+
 try:
     import piexif
     _HAS_PIEXIF = True
@@ -293,29 +300,75 @@ def _compute_prnu(img: Image.Image) -> tuple[float, bool]:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+#  6. JPEG QUANTISATION TABLE ANOMALY
+# ═════════════════════════════════════════════════════════════════════════════
+
+# Stock JPEG quantisation tables emitted by the IJG reference encoder
+# (Annex K of ITU-T T.81) at quality 50. Pillow's `quantization` dict gives
+# us the per-component QT for the image — comparing against these reference
+# matrices catches re-saves by editing software.
+_IJG_LUMA_Q50 = (
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68,109,103, 77,
+    24, 35, 55, 64, 81,104,113, 92,
+    49, 64, 78, 87,103,121,120,101,
+    72, 92, 95, 98,112,100,103, 99,
+)
+
+
+def _check_jpeg_quantisation_anomaly(image_path: str) -> bool:
+    """
+    Detect non-standard JPEG quantisation tables.
+
+    Camera JPEGs use vendor-specific QTs that closely follow the IJG
+    reference. Editing software (Photoshop, GIMP, AI image generators) emits
+    distinctive QTs that often deviate sharply from the IJG family.
+
+    Heuristic: compute mean absolute deviation of the luma QT from the IJG
+    Q50 reference, scaled by the IJG mean. A deviation greater than 0.30
+    is flagged as anomalous.
+
+    Returns False for non-JPEG inputs (PNG, etc.) — those simply cannot have
+    this signal.
+    """
+    try:
+        with Image.open(image_path) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in {"JPEG", "JPG"}:
+                return False
+            qt = getattr(img, "quantization", None)
+            if not qt or 0 not in qt:
+                return False
+            luma = list(qt[0])
+            if len(luma) < 64:
+                return False
+            luma = luma[:64]
+
+        ref       = _IJG_LUMA_Q50
+        ref_mean  = float(sum(ref)) / 64.0
+        deviation = sum(abs(a - b) for a, b in zip(luma, ref)) / 64.0
+        ratio     = deviation / (ref_mean + 1e-8)
+        anomalous = ratio > 0.30
+        log.info("  jpeg_qt_deviation=%.3f  anomaly=%s  (threshold=0.30)",
+                 ratio, anomalous)
+        return bool(anomalous)
+    except Exception as e:
+        log.warning("  JPEG QT check error: %s", e)
+        return False
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 #  CORE FUNCTION
 # ═════════════════════════════════════════════════════════════════════════════
 
-def run_metadata(preprocessing_json_path: str) -> str:
-    """
-    Run metadata forensics on an image.
-    Reads image_path and face_bbox from preprocessing JSON.
-    Saves its own JSON to outputs/metadata/<stem>.json.
-
-    This agent only MEASURES — it does not score or give a verdict.
-    """
+def _compute_metadata(image_path: str, face_bbox: list, face_bboxes: list) -> dict:
+    """Pure measurement core. Used by both the typed `run()` and the legacy
+    JSON-path `run_metadata()` entry. No I/O of preprocessing JSON; just
+    computation on a real image at `image_path`."""
     errors = []
-
-    if not os.path.isfile(preprocessing_json_path):
-        raise FileNotFoundError(
-            f"Preprocessing JSON not found: {preprocessing_json_path}")
-
-    with open(preprocessing_json_path) as f:
-        pre = json.load(f)
-
-    image_path  = pre["image_path"]
-    face_bbox   = pre["face_bbox"]
-    face_bboxes = pre["face_bboxes"]
 
     if not os.path.isfile(image_path):
         raise FileNotFoundError(f"Source image not found: {image_path}")
@@ -357,16 +410,28 @@ def run_metadata(preprocessing_json_path: str) -> str:
         prnu_score, prnu_absent = 0.0, False
         log.error("  PRNU failed: %s", e)
 
+    # 5. JPEG quantisation anomaly
+    try:
+        jpeg_q_anomaly = _check_jpeg_quantisation_anomaly(image_path)
+    except Exception as e:
+        errors.append(f"JPEG-QT: {e}")
+        jpeg_q_anomaly = False
+        log.error("  JPEG QT check failed: %s", e)
+
     # ── output dict — raw measurements only, no scoring ───────────────────────
     # anomaly score for metadata agent:
-    # weighted combination of reliable signals only
-    # software_flagged=0.40, thumbnail_mismatch=0.30, prnu_absent=0.20, no_provenance=0.10
+    #   software_flagged    = 0.35
+    #   thumbnail_mismatch  = 0.25
+    #   prnu_absent         = 0.20
+    #   jpeg_q_anomaly      = 0.10
+    #   no_provenance       = 0.10
     no_provenance = (not camera_present) and (not exif["datetime_original"])
     anomaly_score = round(min(1.0,
-        0.40 * (1.0 if sw_flag        else 0.0) +
-        0.30 * (1.0 if thumb_mismatch else 0.0) +
-        0.20 * (1.0 if prnu_absent    else 0.0) +
-        0.10 * (1.0 if no_provenance  else 0.0)
+        0.35 * (1.0 if sw_flag         else 0.0) +
+        0.25 * (1.0 if thumb_mismatch  else 0.0) +
+        0.20 * (1.0 if prnu_absent     else 0.0) +
+        0.10 * (1.0 if jpeg_q_anomaly  else 0.0) +
+        0.10 * (1.0 if no_provenance   else 0.0)
     ), 6)
 
     result = {
@@ -391,6 +456,8 @@ def run_metadata(preprocessing_json_path: str) -> str:
         # PRNU
         "prnu_score":             prnu_score,     # raw float (lower = more suspicious)
         "prnu_absent":            prnu_absent,    # True = no sensor noise detected
+        # JPEG quantisation
+        "jpeg_quantisation_anomaly": jpeg_q_anomaly,  # True = QT deviates from IJG
         # anomaly score for this agent
         "anomaly_score":          anomaly_score,  # 0=clean, 1=suspicious
         # raw exif dump for report
@@ -403,7 +470,39 @@ def run_metadata(preprocessing_json_path: str) -> str:
         json.dump(result, f, indent=2, default=str)
 
     log.info("✔ metadata done  |  json → %s", json_path)
-    return json_path
+    result["_json_path"] = json_path
+    return result
+
+
+def run(prep: PreprocessingResult) -> MetadataResult:
+    """
+    Typed entry point — measure metadata forensics on the preprocessed image.
+    All required inputs come from `prep`; no preprocessing-JSON file I/O is
+    needed because the data is already in memory.
+    """
+    try:
+        raw = _compute_metadata(prep.image_path, prep.face_bbox, prep.face_bboxes)
+    except Exception as exc:
+        log.error("MetadataAgent error: %s", exc, exc_info=True)
+        return MetadataResult(error=str(exc))
+
+    raw.pop("_json_path", None)  # internal bookkeeping; not part of the contract
+    return MetadataResult(**raw)
+
+
+def run_metadata(preprocessing_json_path: str) -> str:
+    """
+    Legacy entry point — reads the preprocessing JSON written to disk and
+    runs `_compute_metadata`. Retained for `preprocessing_metadata_agent/
+    pipeline.py`. The orchestrator (master_agent.py) uses `run()` directly.
+    """
+    if not os.path.isfile(preprocessing_json_path):
+        raise FileNotFoundError(
+            f"Preprocessing JSON not found: {preprocessing_json_path}")
+    with open(preprocessing_json_path) as f:
+        pre = json.load(f)
+    raw = _compute_metadata(pre["image_path"], pre["face_bbox"], pre["face_bboxes"])
+    return raw["_json_path"]
 
 
 # ═════════════════════════════════════════════════════════════════════════════

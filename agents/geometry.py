@@ -2,10 +2,19 @@ import cv2
 import dlib
 import numpy as np
 import os
+import sys
 import math
+from pathlib import Path
 
 
 PREDICTOR_PATH = "shape_predictor_68_face_landmarks.dat"
+
+# Pydantic contracts — module-level run() returns the typed result so the
+# orchestrator can use the same _runner(...) registration as every other agent.
+_PROJECT_DIR_FOR_CONTRACTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_DIR_FOR_CONTRACTS not in sys.path:
+    sys.path.insert(0, _PROJECT_DIR_FOR_CONTRACTS)
+from contracts import GeometryResult, PreprocessingResult  # noqa: E402
 
 NORMS = {
     "inter_ocular_dist": (149.637, 14.964),
@@ -242,37 +251,76 @@ class GeometryAgent:
     # ------------------------------------------------------------------ #
     #  Overlay image — Figure 1 in report                                 #
     # ------------------------------------------------------------------ #
-    def _save_overlay(self, img, pts, out_dir: str = "."):
+    def _save_overlay(self, img, pts, face_bbox, image_stem: str = "image"):
         """
-        Draw landmark overlay and save to out_dir.
-        No longer requires image_path — takes an explicit output directory.
+        Draw landmark overlay on face crop only and save to outputs/geometry.
+        
+        Parameters:
+        -----------
+        img : np.ndarray (full image)
+        pts : np.ndarray (68 landmarks, full image coordinates)
+        face_bbox : list [x1, y1, x2, y2] in full image coordinates
+        image_stem : str (filename without extension, e.g., "9" from "9.jpg")
+        
+        Returns:
+        --------
+        out_path : str (absolute path to saved overlay image)
         """
-        overlay = img.copy()
-        for i, (x, y) in enumerate(pts.astype(int)):
+        # Create output directory
+        out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
+                               "outputs", "geometry")
+        os.makedirs(out_dir, exist_ok=True)
+        
+        # Crop to face region
+        x1, y1, x2, y2 = face_bbox
+        face_crop = img[y1:y2, x1:x2].copy()
+        
+        # Translate landmarks to face crop coordinates
+        pts_cropped = pts.copy()
+        pts_cropped[:, 0] -= x1  # shift x
+        pts_cropped[:, 1] -= y1  # shift y
+        
+        # Draw landmarks on face crop
+        overlay = face_crop.copy()
+        for i, (x, y) in enumerate(pts_cropped.astype(int)):
             cv2.circle(overlay, (x, y), 2, (0, 255, 0), -1)
             cv2.putText(overlay, str(i), (x + 2, y - 2),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.25, (0, 200, 255), 1)
+        
+        # Draw jaw line (points 0-16)
         for i in range(0, 16):
-            cv2.line(overlay, tuple(pts[i].astype(int)),
-                     tuple(pts[i + 1].astype(int)), (255, 100, 0), 1)
-        mid_x = int((pts[0, 0] + pts[16, 0]) / 2)
-        cv2.line(overlay, (mid_x, int(pts[27, 1])),
-                 (mid_x, int(pts[8, 1])), (0, 100, 255), 1)
-        out_path = os.path.join(out_dir, "figure1_landmark_overlay.png")
+            cv2.line(overlay, tuple(pts_cropped[i].astype(int)),
+                     tuple(pts_cropped[i + 1].astype(int)), (255, 100, 0), 2)
+        
+        # Draw vertical symmetry line
+        mid_x = int((pts_cropped[0, 0] + pts_cropped[16, 0]) / 2)
+        cv2.line(overlay, (mid_x, int(pts_cropped[27, 1])),
+                 (mid_x, int(pts_cropped[8, 1])), (0, 100, 255), 2)
+        
+        # Save with consistent naming
+        out_path = os.path.join(out_dir, f"{image_stem}_geometry_landmarks.png")
         cv2.imwrite(out_path, overlay)
         return out_path
 
     # ------------------------------------------------------------------ #
     #  Public entry point                                                  #
     # ------------------------------------------------------------------ #
-    def run(self, image_bgr: np.ndarray, face_present: bool) -> dict:
+    def run(self, image_bgr: np.ndarray, face_present: bool,
+            face_bbox: list | None = None, image_stem: str = "geometry") -> dict:
         """
-        Entry point called by geometry_tool in master_agent.
+        Entry point called by the orchestrator.
 
         Parameters
         ----------
         image_bgr   : np.ndarray  — full image loaded by cv2.imread in master_agent
-        face_present: bool        — always True (gate handled by preprocess_node)
+        face_present: bool        — gate result from preprocess_node
+        face_bbox   : list | None — optional [x1, y1, x2, y2] from preprocessing.
+                                    When provided, the internal dlib detection
+                                    pass is skipped (avoids redundant work and
+                                    keeps geometry/preprocessing agreement on
+                                    which face is being analysed).
+        image_stem  : str         — filename stem for consistent landmark overlay naming
+                                    (e.g., "9" from "9.jpg"). Default "geometry".
 
         Returns
         -------
@@ -281,18 +329,21 @@ class GeometryAgent:
         if not face_present:
             return {"agent_applicable": False}
 
-        # ── Run dlib detector internally (not passed in from outside) ──────
         img = image_bgr.copy()
         h, w = img.shape[:2]
 
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
-        dets = self.detector(rgb, 1)
-        if len(dets) == 0:
-            return {"agent_applicable": False, "error": "dlib: no face detected"}
-
-        det = dets[0]  # use highest-confidence detection
-        face_bbox = [det.left(), det.top(), det.right(), det.bottom()]
+        # ── Use preprocessing's bbox when available; fall back to dlib ────
+        if face_bbox and len(face_bbox) == 4:
+            face_bbox = [int(face_bbox[0]), int(face_bbox[1]),
+                         int(face_bbox[2]), int(face_bbox[3])]
+        else:
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+            dets = self.detector(rgb, 1)
+            if len(dets) == 0:
+                return {"agent_applicable": False, "error": "dlib: no face detected"}
+            det = dets[0]  # use highest-confidence detection
+            face_bbox = [det.left(), det.top(), det.right(), det.bottom()]
 
         # ── Landmarks from numpy array (no file I/O) ───────────────────────
         pts      = self._get_landmarks(img, face_bbox)
@@ -340,5 +391,48 @@ class GeometryAgent:
             "nasolabial_fold_depth":  metrics["nasolabial_fold_depth"],
             "lip_metric_available":   lip_ratio is not None,
             "yaw_correction_factor":  self._estimate_yaw_correction(pts),
-            "overlay_image_path":     self._save_overlay(img, pts),
+            "overlay_image_path":     self._save_overlay(img, pts, face_bbox, image_stem),
         }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  PYDANTIC ENTRY POINT — consumed by master_agent / evaluate_system
+#  Matches every other agent's contract: run(prep) -> SomeResult.
+# ═════════════════════════════════════════════════════════════════════════════
+
+def run(prep: PreprocessingResult) -> GeometryResult:
+    """
+    Geometry forensic analysis on the preprocessed image.
+
+    Loads the BGR image via prep.load_image_bgr(), passes preprocessing's
+    face_bbox down so the agent doesn't redundantly re-detect, then wraps
+    the raw measurement dict into a typed GeometryResult. The key-alias
+    `interocular_dist_px` -> `inter_ocular_dist` is performed here so the
+    Pydantic field receives the actual measurement instead of the default 0.0.
+    """
+    try:
+        img_bgr = prep.load_image_bgr()
+    except FileNotFoundError as exc:
+        return GeometryResult(error=str(exc))
+
+    # Extract image stem for consistent landmark overlay naming
+    image_stem = Path(prep.image_path).stem if prep.image_path else "geometry"
+    
+    raw = GeometryAgent().run(
+        image_bgr=img_bgr,
+        face_present=bool(prep.face_detected),
+        face_bbox=list(prep.face_bbox) if prep.face_bbox else None,
+        image_stem=image_stem,
+    )
+
+    if not isinstance(raw, dict):
+        return GeometryResult(error="geometry agent returned non-dict")
+
+    # Key alias: agent emits the spec key 'interocular_dist_px', the typed
+    # field is 'inter_ocular_dist'. Without remap, Pydantic keeps the default.
+    if "inter_ocular_dist" not in raw and "interocular_dist_px" in raw:
+        raw["inter_ocular_dist"] = raw["interocular_dist_px"]
+
+    # Pydantic v2 ignores unknown keys with extra='allow' (see contracts._BASE),
+    # so the agent's extra report fields round-trip without re-mapping.
+    return GeometryResult.model_validate(raw)

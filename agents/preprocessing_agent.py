@@ -43,8 +43,24 @@ from typing import Optional, Type
 
 import numpy as np
 from PIL import Image, ImageChops, ImageEnhance
-from langchain.tools import BaseTool
 from pydantic import BaseModel, Field
+
+# LangChain wrapper is optional — only needed by
+# preprocessing_metadata_agent/pipeline.py. The master_agent flow uses
+# `run()` directly and does not require langchain.
+try:
+    from langchain.tools import BaseTool
+    _HAS_LANGCHAIN = True
+except ImportError:
+    BaseTool = object  # type: ignore[assignment,misc]
+    _HAS_LANGCHAIN = False
+
+# Pydantic output contract — what every downstream agent consumes
+import sys as _sys, os as _os
+_PROJECT_DIR = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _PROJECT_DIR not in _sys.path:
+    _sys.path.insert(0, _PROJECT_DIR)
+from contracts import PreprocessingResult
 
 # ── optional face detection backends ─────────────────────────────────────────
 try:
@@ -79,7 +95,26 @@ logging.basicConfig(
 log = logging.getLogger("PreprocessingAgent")
 
 OUTPUT_DIR  = Path("outputs/preprocessing")
-TARGET_SIZE = (512, 512)
+
+# Canonical model inputs — produced ONCE here, consumed directly by
+# downstream agents (no further geometric ops). The artefact KIND is
+# what the corresponding model was trained on:
+#
+#   scene_224   → FreqNet (frequency_agent). Original FreqNet training
+#                 corpus is FF++ video frames (scenes), NOT face crops;
+#                 face-cropping degrades accuracy.
+#   scene_256   → NPR     (texture_agent). NPR training corpus mixes
+#                 face-cropped and scene-level sources, all forced to
+#                 256×256; scene-resize matches the dominant condition.
+#   face_380    → EfficientNet-B4 (vlm.py grad-cam). train_efficientnet.py
+#                 explicitly says "Resize an already face-cropped image";
+#                 this is the only model that genuinely wants the face
+#                 crop. Doubles as the heat-map backdrop and as the
+#                 legacy `face_crop_path` alias.
+SCENE_SIZES        = (224, 256)
+FACE_CROP_SIZES    = (380,)
+LEGACY_FACE_CROP_SIZE = 380
+
 ELA_QUALITY = 75          # lower quality → larger diff → easier to spot edits
 ELA_AMPLIFY = 10.0        # amplification for visualisation
 
@@ -228,19 +263,136 @@ def _detect_all_faces(path: str,
 #  4. NORMALISATION
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _normalise(img: Image.Image, bbox: list[int]) -> Image.Image:
+def _square_face_crop(img: Image.Image, bbox: list[int],
+                      pad_pct: float = 0.15) -> Image.Image:
     """
-    Crop to face bbox with 15% padding on each side,
-    convert to RGB, resize to 512×512 using Lanczos.
+    Produce a SQUARE RGB face crop centred on `bbox`.
+
+    The square side is `max(bw, bh) * (1 + 2*pad_pct)`. When the square
+    overruns the image bounds, reflection padding (BORDER_REFLECT_101) is
+    applied to the source image so the returned crop is *always* exactly
+    square. This eliminates the aspect-ratio distortion that otherwise
+    occurs when the bbox is rectangular and we resize to a square target.
+
+    Returns: RGB PIL.Image of shape (side, side).
     """
     x1, y1, x2, y2 = bbox
-    W, H = img.size
-    px   = int((x2 - x1) * 0.15)
-    py   = int((y2 - y1) * 0.15)
-    x1   = max(0, x1 - px);  y1 = max(0, y1 - py)
-    x2   = min(W, x2 + px);  y2 = min(H, y2 + py)
-    return img.crop((x1, y1, x2, y2)).convert("RGB").resize(
-        TARGET_SIZE, Image.LANCZOS)
+    bw, bh         = max(1, x2 - x1), max(1, y2 - y1)
+    cx, cy         = (x1 + x2) // 2, (y1 + y2) // 2
+
+    side = int(round(max(bw, bh) * (1.0 + 2.0 * pad_pct)))
+    half = side // 2
+    side = half * 2  # ensure even
+
+    arr = np.array(img.convert("RGB"))           # H×W×3 RGB ndarray
+    H, W = arr.shape[:2]
+
+    left   = max(0, half - cx)
+    top    = max(0, half - cy)
+    right  = max(0, (cx + half) - W)
+    bottom = max(0, (cy + half) - H)
+
+    if left or top or right or bottom:
+        if _HAS_CV2:
+            arr = cv2.copyMakeBorder(arr, top, bottom, left, right,
+                                     cv2.BORDER_REFLECT_101)
+        else:
+            arr = np.pad(arr, ((top, bottom), (left, right), (0, 0)),
+                         mode="reflect")
+        cx += left
+        cy += top
+
+    crop = arr[cy - half:cy + half, cx - half:cx + half]
+    return Image.fromarray(crop)
+
+
+def _make_efficientnet_input(image_path: str, face_bbox: list[int],
+                             stem: str) -> str:
+    """
+    Build EfficientNet-B4's input EXACTLY as train_efficientnet.py would
+    have produced it at validation time. Saved as a 380×380 PNG at
+    `outputs/preprocessing/<stem>_face_380.png`. Downstream vlm.py just
+    does ToTensor + Normalize on this file.
+
+    Pipeline (replicates train_efficientnet.py:380-427 + 526-532):
+      1. cv2.imread(path) → BGR
+      2. Apply 25% padding to face_bbox (NOT 15%)
+      3. Clip bbox to image bounds — no reflection, matches training
+      4. Crop, then cv2.resize to 512×512 with INTER_LANCZOS4
+      5. BGR → RGB → PIL
+      6. PIL Resize(int(380*1.14))=433 with BILINEAR (torchvision default)
+      7. PIL CenterCrop(380)
+      8. Save as PNG (lossless)
+    """
+    out_path = str(OUTPUT_DIR / f"{stem}_face_380.png")
+
+    if not _HAS_CV2:
+        # cv2 unavailable — fall back to a pure-PIL approximation. This
+        # path is exercised on minimal installs; production always has
+        # cv2 because preprocessing's face detection requires it.
+        with Image.open(image_path) as src:
+            rgb = src.convert("RGB")
+        x1, y1, x2, y2 = face_bbox
+        bw, bh = x2 - x1, y2 - y1
+        px, py = int(bw * 0.25), int(bh * 0.25)
+        x1 = max(0, x1 - px); y1 = max(0, y1 - py)
+        x2 = min(rgb.width, x2 + px); y2 = min(rgb.height, y2 + py)
+        crop = rgb.crop((x1, y1, x2, y2)).resize((512, 512), Image.LANCZOS)
+        crop = crop.resize((433, 433), Image.BILINEAR)
+        left = (433 - 380) // 2
+        crop = crop.crop((left, left, left + 380, left + 380))
+        crop.save(out_path, format="PNG")
+        return out_path
+
+    bgr = cv2.imread(image_path)
+    if bgr is None:
+        raise FileNotFoundError(f"cv2.imread failed for {image_path}")
+    H, W = bgr.shape[:2]
+
+    x1, y1, x2, y2 = face_bbox
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    px, py = int(bw * 0.25), int(bh * 0.25)
+    x1 = max(0, x1 - px); y1 = max(0, y1 - py)
+    x2 = min(W, x2 + px); y2 = min(H, y2 + py)
+
+    crop_bgr = bgr[y1:y2, x1:x2]
+    crop_512 = cv2.resize(crop_bgr, (512, 512),
+                          interpolation=cv2.INTER_LANCZOS4)
+
+    crop_rgb = cv2.cvtColor(crop_512, cv2.COLOR_BGR2RGB)
+    pil_512 = Image.fromarray(crop_rgb)
+
+    pil_433 = pil_512.resize((433, 433), Image.BILINEAR)
+    left = (433 - 380) // 2
+    pil_380 = pil_433.crop((left, left, left + 380, left + 380))
+
+    pil_380.save(out_path, format="PNG")
+    return out_path
+
+
+def _save_scene_resizes(img: Image.Image, stem: str,
+                        sizes: tuple[int, ...]) -> dict[int, str]:
+    """
+    Save `<stem>_scene_<size>.png` — the ORIGINAL image resized to
+    size×size with **BILINEAR** interpolation, saved **losslessly** as
+    PNG.
+
+    Why BILINEAR: torchvision's `transforms.Resize` defaults to BILINEAR
+    on PIL inputs, and that is what train_texture.py val uses. The
+    resampling filter changes the spectrum, and the model only ever saw
+    bilinear-filtered images at training time.
+
+    Why PNG (not JPEG): JPEG re-encoding (even at q=95/100) introduces
+    DCT-quantisation noise that perturbs the model output relative to
+    training. PNG preserves bit-exact pixels.
+    """
+    rgb = img.convert("RGB")
+    paths: dict[int, str] = {}
+    for size in sizes:
+        out = OUTPUT_DIR / f"{stem}_scene_{size}.png"
+        rgb.resize((size, size), Image.BILINEAR).save(out, format="PNG")
+        paths[size] = str(out)
+    return paths
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -280,15 +432,15 @@ def _compute_ela(img: Image.Image) -> float:
 #  CORE FUNCTION
 # ═════════════════════════════════════════════════════════════════════════════
 
-def run_preprocessing(image_path: str) -> str:
+def run(image_path: str) -> PreprocessingResult:
     """
-    Run preprocessing on one image.
-    Saves JSON to outputs/preprocessing/<stem>.json.
-    Returns the JSON file path.
+    Primary typed entry point — runs preprocessing on ONE image and returns
+    a `PreprocessingResult` Pydantic object. Every downstream sub-agent
+    receives this object as its input contract.
 
-    This agent only MEASURES — it does not score or give a verdict.
-    The anomaly scoring and verdict happen in pipeline.py after
-    all agents have run.
+    A JSON snapshot is also written to `outputs/preprocessing/<stem>.json`
+    and its path is exposed via `preprocessing_json_path` so legacy callers
+    (metadata pipeline, batch_run.py) that still want a path can use it.
     """
     errors   = []
     abs_path = str(Path(image_path).resolve())
@@ -327,43 +479,98 @@ def run_preprocessing(image_path: str) -> str:
         errors.append(f"ela: {e}")
         ela_score = 0.0
 
-    # 6. normalise on primary face — for downstream DL models ONLY.
-    #    NOT used for any forensic analysis.
-    try:
-        norm_img = _normalise(img, face_bbox)
-    except Exception as e:
-        errors.append(f"normalise: {e}")
-        norm_img = img.convert("RGB").resize(TARGET_SIZE, Image.LANCZOS)
-
-    # 7. save normalised image (downstream agents use this)
+    # 6. produce canonical model inputs. This is the ONLY place geometric
+    #    resizing happens in the pipeline — downstream DL agents apply
+    #    ToTensor + Normalize and feed the model directly.
+    #
+    #    Two artefact kinds, each replicating its model's training-time
+    #    val transform exactly:
+    #      • scene_<size>.png — original image BILINEAR-resized to
+    #        size×size, saved losslessly (matches train_texture.py val).
+    #        Consumed by NPR (256) and FreqNet (224).
+    #      • face_380.png     — full EfficientNet val pipeline applied:
+    #        cv2 face crop with 25% pad → cv2.resize(512, LANCZOS4) →
+    #        PIL Resize(433, BILINEAR) → CenterCrop(380), saved
+    #        losslessly (matches train_efficientnet.py val).
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    stem          = Path(abs_path).stem
-    norm_img_path = str(OUTPUT_DIR / f"{stem}_normalised.jpg")
-    norm_img.save(norm_img_path, quality=95)
+    stem = Path(abs_path).stem
 
-    # ── output dict — raw measurements only, no scoring ───────────────────────
-    result = {
-        "image_path":          abs_path,
-        "face_bbox":           face_bbox,       # [x1,y1,x2,y2] primary face
-        "face_bboxes":         face_bboxes,     # all faces
-        "face_count":          face_count,
-        "face_detected":       face_detected,
-        "image_dims":          image_dims,      # [W, H] original
-        "hash_sha256":         sha256,          # chain of custody
-        "hash_md5":            md5,             # chain of custody
-        "ela_score":           ela_score,       # 0=clean, 1=heavily altered
-        "anomaly_score":       ela_score,       # preprocessing anomaly = ela_score
-        "normalised_img_path": norm_img_path,   # 512×512 face crop for DL models
-        "exif_metadata":       exif_meta,
-        "errors":              errors,
+    # Scene-level resizes — NPR (256) and FreqNet (224).
+    scene_paths = _save_scene_resizes(img, stem, SCENE_SIZES)
+    scene_224_path = scene_paths[224]
+    scene_256_path = scene_paths[256]
+
+    # EfficientNet input — full training-pipeline replication.
+    try:
+        face_crop_380_path = _make_efficientnet_input(abs_path, face_bbox, stem)
+    except Exception as e:
+        errors.append(f"efficientnet_input: {e}")
+        # Fallback: just resize the scene to 380 as a last resort.
+        face_crop_380_path = str(OUTPUT_DIR / f"{stem}_face_380.png")
+        img.convert("RGB").resize((380, 380), Image.BILINEAR) \
+                          .save(face_crop_380_path, format="PNG")
+
+    # Legacy alias — points at the 380 face crop (also the heat-map backdrop).
+    norm_img_path = face_crop_380_path
+
+    # ── snapshot dict — kept JSON-serialisable for the legacy json file ──────
+    snapshot = {
+        "image_path":           abs_path,
+        "face_bbox":            face_bbox,
+        "face_bboxes":          face_bboxes,
+        "face_count":           face_count,
+        "face_detected":        face_detected,
+        "image_dims":           image_dims,
+        "hash_sha256":          sha256,
+        "hash_md5":             md5,
+        "ela_score":            ela_score,
+        "anomaly_score":        ela_score,
+        "scene_224_path":       scene_224_path,        # FreqNet
+        "scene_256_path":       scene_256_path,        # NPR
+        "face_crop_380_path":   face_crop_380_path,    # EfficientNet
+        "normalised_img_path":  norm_img_path,         # legacy alias = 380 crop
+        "exif_metadata":        exif_meta,
+        "errors":               errors,
     }
 
     json_path = str(OUTPUT_DIR / f"{stem}.json")
     with open(json_path, "w") as f:
-        json.dump(result, f, indent=2, default=str)
+        json.dump(snapshot, f, indent=2, default=str)
 
     log.info("✔ preprocessing done  |  json → %s", json_path)
-    return json_path
+
+    # ── Pydantic contract returned to caller ──────────────────────────────────
+    return PreprocessingResult(
+        image_path=abs_path,
+        hash_sha256=sha256,
+        hash_md5=md5,
+        face_bbox=face_bbox,
+        face_bboxes=face_bboxes,
+        face_count=face_count,
+        face_detected=face_detected,
+        face_crop_path=norm_img_path,             # legacy alias = 380 crop
+        scene_224_path=scene_224_path,            # FreqNet
+        scene_256_path=scene_256_path,            # NPR
+        face_crop_380_path=face_crop_380_path,    # EfficientNet
+        image_dims=image_dims,
+        exif_metadata=exif_meta,
+        ela_score=ela_score,
+        anomaly_score=ela_score,
+        preprocessing_json_path=json_path,
+        errors=errors,
+    )
+
+
+def run_preprocessing(image_path: str) -> str:
+    """
+    Legacy entry point. Runs the typed `run()` and returns the path to the
+    JSON snapshot written to `outputs/preprocessing/<stem>.json`.
+
+    Kept because `preprocessing_metadata_agent/pipeline.py` and other
+    stand-alone scripts depend on this signature. The orchestrator
+    (master_agent.py) uses `run()` directly.
+    """
+    return run(image_path).preprocessing_json_path or ""
 
 
 # ═════════════════════════════════════════════════════════════════════════════
