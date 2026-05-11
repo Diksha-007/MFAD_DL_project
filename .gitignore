@@ -54,6 +54,7 @@ venv.bak/
 # ─────────────────────────────────────────────────────────────────────────
 # LLM / AI Tool Configurations (keep structure, ignore cache)
 # ─────────────────────────────────────────────────────────────────────────
+.vscode/
 .code-review-graph/
 .claude/
 .kiro/
@@ -86,7 +87,6 @@ dataset/**/*.webp
 dataset/**/*.bmp
 !dataset/DATASET_SUMMARY.md
 dataset/samples/
-!dataset/samples/**/*
 
 # ─────────────────────────────────────────────────────────────────────────
 # Model Weights & Checkpoints (too large, download on demand)
