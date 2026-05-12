@@ -90,6 +90,7 @@ def analyze():
         
         # Get metadata from form
         subject_name = request.form.get('subject_name', 'Unknown').strip()
+        submitting_party = request.form.get('submitting_party', 'Not Specified').strip()
         reviewing_analyst = request.form.get('reviewing_analyst', 'Dev Nagaich').strip()
         
         # Save uploaded file temporarily
@@ -97,7 +98,7 @@ def analyze():
         temp_path = Path(app.config['UPLOAD_FOLDER']) / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{filename}"
         file.save(str(temp_path))
         
-        log.info(f"[API] Analyzing: {temp_path.name} | Subject: {subject_name} | Reviewing: {reviewing_analyst}")
+        log.info(f"[API] Analyzing: {temp_path.name} | Subject: {subject_name} | Submitting: {submitting_party} | Reviewing: {reviewing_analyst}")
         
         # Run full analysis pipeline with fixed lead analyst (analyse_image returns MasterReport)
         master_report = analyse_image(str(temp_path), analyst_name=LAB_CONFIG['lead_analyst'])
@@ -107,6 +108,7 @@ def analyze():
         ANALYSIS_CACHE[analysis_id] = {
             "master_report": master_report,
             "subject_name": subject_name,
+            "submitting_party": submitting_party,
             "reviewing_analyst": reviewing_analyst,
             "image_path": str(temp_path),
             "timestamp": datetime.now(),

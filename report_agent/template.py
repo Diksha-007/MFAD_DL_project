@@ -779,7 +779,7 @@ def _build_cover(ctx, styles):
     meta_rows = [
         ["REPORT ID",       report_id],
         ["DATE GENERATED",  generated],
-        ["ANALYST",         analyst],
+        ["LEAD ANALYST",         analyst],
         ["LABORATORY",      lab],
         ["SUBJECT IMAGE",   os.path.basename(str(image_path))],
         ["SHA-256 HASH",    sha256[:32] + "..." if len(str(sha256)) > 35 else sha256],
@@ -1952,19 +1952,28 @@ def _build_legal_certification(ctx, styles):
     story.append(Spacer(1, 5 * mm))
 
     # Declaration box
-    analyst    = ctx.get("analyst_name", "[ANALYST NAME]")
-    lab        = ctx.get("lab_accreditation", "[LABORATORY ACCREDITATION]")
-    report_id  = ctx.get("report_id", "DFA-XXXX-TC-XXXXXX")
-    generated  = ctx.get("generated_at", datetime.utcnow().isoformat())
+    analyst            = ctx.get("lead_analyst", ctx.get("analyst_name", "[ANALYST NAME]"))
+    reviewing_analyst  = ctx.get("reviewing_analyst", "[REVIEWING ANALYST]")
+    lab                = ctx.get("lab_name", "MANAS Lab")
+    submitting_party   = ctx.get("submitting_party", "[SUBMITTING PARTY]")
+    report_id          = ctx.get("report_id", ctx.get("case_id", "DFA-XXXX-TC-XXXXXX"))
+    generated          = ctx.get("generated_at", ctx.get("timestamp", datetime.utcnow().isoformat()))
 
     decl_text = (
+        f"<b>Laboratory:</b> {lab}<br/>"
+        f"<b>Lead Analyst:</b> {analyst}<br/>"
+        f"<b>Reviewing Analyst:</b> {reviewing_analyst}<br/>"
+        f"<b>Report ID:</b> {report_id}<br/>"
+        f"<b>Submitting Party:</b> {submitting_party}<br/>"
+        f"<br/>"
         f"I, <b>{analyst}</b>, employed by / accredited through <b>{lab}</b>, hereby certify that "
         f"the forensic analysis described in this report (ID: <b>{report_id}</b>, generated "
         f"{generated}) was conducted in accordance with the above referenced standards. "
         f"The methodology, measurements, and conclusions presented herein represent my "
         f"independent professional opinion based on the analytical outputs of the system. "
-        f"This report is submitted for lawful forensic purposes and is admissible as expert "
-        f"testimony under the applicable rules of evidence."
+        f"This report has been reviewed by <b>{reviewing_analyst}</b> on behalf of "
+        f"<b>{submitting_party}</b>. This report is submitted for lawful forensic purposes "
+        f"and is admissible as expert testimony under the applicable rules of evidence."
     )
     decl_style = ParagraphStyle(
         "decl", fontName=T.FONT_BODY, fontSize=8.5,
