@@ -674,7 +674,8 @@ def _draw_inner_page(c, doc):
     # Lab name left
     c.setFillColor(T.CYAN)
     c.setFont(T.FONT_BOLD, 8)
-    c.drawString(T.MARGIN_L, h - T.MARGIN_T + 7, "MFAD FORENSIC AI LABORATORY")
+    lab_name = str(doc._ctx.get("lab_name", "MANAS Lab"))
+    c.drawString(T.MARGIN_L, h - T.MARGIN_T + 7, lab_name.upper())
 
     # Report ID right
     report_id = getattr(doc, "_report_id", "DFA-XXXX-TC-XXXXXX")
@@ -762,16 +763,16 @@ def _build_cover(ctx, styles):
 
     # Subtitle / system name
     story.append(Paragraph(
-        "MFAD — MULTI-FACTOR AI DEEPFAKE DETECTION SYSTEM",
+        f"{ctx.get('lab_name', 'MANAS Lab').upper()} — MULTI-FACTOR AI DEEPFAKE DETECTION SYSTEM",
         styles["cover_sub"]
     ))
     story.append(Spacer(1, 8 * mm))
 
     # Meta info block
-    report_id  = ctx.get("report_id", "DFA-XXXX-TC-XXXXXX")
+    report_id  = ctx.get("case_id", ctx.get("report_id", "DFA-XXXX-TC-XXXXXX"))
     generated  = ctx.get("generated_at", datetime.utcnow().isoformat())
-    analyst    = ctx.get("analyst_name", "N/A")
-    lab        = ctx.get("lab_accreditation", "N/A")
+    analyst    = ctx.get("lead_analyst", ctx.get("analyst_name", "N/A"))
+    lab        = ctx.get("lab_name", "MANAS Lab")
     image_path = ctx.get("image_path", "N/A")
     sha256     = ctx.get("hash_sha256", "N/A")
 
@@ -890,7 +891,7 @@ def _build_toc_and_executive(ctx, styles):
     summary_text = (
         f"This report (<b>{report_id}</b>) presents the findings of an automated "
         f"multi-factor forensic examination of the image <i>{image_path}</i>. "
-        f"The MFAD pipeline applied seven independent analytical layers — "
+        f"The analysis pipeline applied seven independent analytical layers — "
         f"pre-processing and integrity, facial geometry, frequency-domain analysis, "
         f"texture-residual classification, vision-language explainability, "
         f"biological-plausibility assessment, and metadata analysis — "
@@ -947,21 +948,21 @@ def _build_chain_of_custody(ctx, styles):
         evidence_item = img_basename
 
     rows = [
-        ("Report ID",              str(ctx.get("report_id", "—"))),
+        ("Report ID",              str(ctx.get("case_id", ctx.get("report_id", "—")))),
         ("Case Number",            str(ctx.get("case_number", ctx.get("case_id", "—")))),
         ("Date of Submission",     _fmt_dt(intake_ts)),
         ("Date of Analysis",       _fmt_dt(intake_ts, with_time=False)),
         ("Date of Report",         _fmt_dt(report_ts, with_time=False)),
         ("Submitting Party",       str(ctx.get("submitting_party", "—"))),
-        ("Subject / Person",       str(ctx.get("subject", "—"))),
+        ("Subject / Person",       str(ctx.get("subject_name", ctx.get("subject", "—")))),
         ("Evidence Item",          evidence_item),
         ("SHA-256 Hash (Input)",   sha256),
         ("MD5 Hash (Input)",       md5),
         ("Storage Medium",         str(ctx.get("storage_medium",
                                               "Write-blocked working copy, verified pre & post analysis"))),
-        ("Lead Analyst",           str(ctx.get("analyst_name", "—"))),
+        ("Lead Analyst",           str(ctx.get("lead_analyst", ctx.get("analyst_name", "—")))),
         ("Reviewing Analyst",      str(ctx.get("reviewing_analyst", "—"))),
-        ("Lab Accreditation",      str(ctx.get("lab_accreditation", "—"))),
+        ("Lab Accreditation",      str(ctx.get("lab_name", "MANAS Lab"))),
     ]
 
     label_style = ParagraphStyle(
@@ -1073,11 +1074,11 @@ def _build_analytical_methodology(ctx, styles):
     """
     story = []
     story.append(SectionHeader("§3  ANALYTICAL METHODOLOGY",
-                               ref="MFAD Pipeline"))
+                               ref="Deepfake Detection System"))
     story.append(Spacer(1, 2 * mm))
 
     intro = (
-        "<b>How the determination is reached.</b> MFAD applies a sequence of "
+        "<b>How the determination is reached.</b> The analysis applies a sequence of "
         "independent forensic layers to the image. Each layer outputs an "
         "anomaly score that is treated as evidence by the final Bayesian "
         "ensemble. Independence between layers is the key property: it is "
@@ -1712,7 +1713,7 @@ def _build_fallback_narrative(ctx):
 
     para1 = (
         f"Analysis of the submitted image was conducted across multiple independent "
-        f"forensic modules using the MFAD Multi-Factor AI Deepfake Detection pipeline. "
+        f"forensic modules using the MANAS Lab Multi-Factor AI Deepfake Detection pipeline. "
         f"The Bayesian ensemble fusion model returned a DeepFake Prediction Score of "
         f"<b>{score*100:.1f}%</b> with a 95% confidence interval of "
         f"[{ci[0]*100:.1f}%–{ci[1]*100:.1f}%], yielding a primary verdict of "
@@ -1961,7 +1962,7 @@ def _build_legal_certification(ctx, styles):
         f"the forensic analysis described in this report (ID: <b>{report_id}</b>, generated "
         f"{generated}) was conducted in accordance with the above referenced standards. "
         f"The methodology, measurements, and conclusions presented herein represent my "
-        f"independent professional opinion based on the analytical outputs of the MFAD system. "
+        f"independent professional opinion based on the analytical outputs of the system. "
         f"This report is submitted for lawful forensic purposes and is admissible as expert "
         f"testimony under the applicable rules of evidence."
     )
@@ -2014,7 +2015,7 @@ def _build_legal_certification(ctx, styles):
         textColor=T.GREY_MID, alignment=TA_CENTER, leading=12,
     )
     story.append(Paragraph(
-        "This report was generated automatically by the MFAD Forensic AI system. "
+        "This report was generated automatically by the MANAS Lab Forensic AI system. "
         "Findings are probabilistic in nature and must be reviewed by a qualified human forensic analyst "
         "before being submitted as evidence in any legal proceeding.",
         notice_style
@@ -2067,8 +2068,9 @@ def build_report(ctx: dict, output_path: str) -> str:
         topMargin=T.MARGIN_T,
         bottomMargin=T.MARGIN_B,
     )
-    # Attach report_id so header/footer can access it
+    # Attach report_id and context so header/footer can access them
     doc._report_id = ctx.get("report_id", "DFA-XXXX-TC-XXXXXX")
+    doc._ctx = ctx
 
     # Cover frame (full page, very small margins so the bg bleeds)
     cover_frame = Frame(
