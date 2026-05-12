@@ -1373,7 +1373,7 @@ def _build_per_module_findings(ctx, styles):
 
     vlm_data = [
         ["Field", "Value", "Status"],
-        ["EfficientNet-B4 GAN Probability", f"{float(ctx.get('gan_probability', ctx.get('zone_gan_probability', 0)) or 0)*100:.1f}%",
+        ["EfficientNet-B4 Probability", f"{float(ctx.get('gan_probability', ctx.get('zone_gan_probability', 0)) or 0)*100:.1f}%",
          _safe_status(ctx.get('gan_probability', ctx.get('zone_gan_probability')), lambda v: "⚠ DEEPFAKE" if float(v or 0) > 0.5 else "✓ AUTHENTIC")],
         ["LLaVA-1.5-7b Verdict", str(ctx.get("vlm_verdict") or "None"),
          "⚠ DEEPFAKE" if str(ctx.get("vlm_verdict") or "").lower() == "deepfake" else ("⚠ UNAVAILABLE" if not ctx.get("vlm_verdict") else "✓ AUTHENTIC")],
@@ -1650,12 +1650,12 @@ def _build_fusion(ctx, styles):
     story.append(Paragraph("MODEL STATISTICS (§6 FIXED CONSTANTS)", styles["section_heading"]))
     stats_data = [
         ["Statistic", "Value", "Description"],
-        ["Model AUC-ROC",        str(ctx.get("model_auc_roc", "0.983")),
-         "Area under ROC curve — classifier discrimination"],
-        ["False Positive Rate",  f"{float(ctx.get('false_positive_rate', 0.021))*100:.1f}%",
+        ["Model AUC-ROC",        str(ctx.get("model_auc_roc", "0.990")),
+         "Area under ROC curve — classifier discrimination (avg top 8 GAN datasets)"],
+        ["Equal Error Rate (EER)", f"{float(ctx.get('eer_mean', 0.037))*100:.1f}%",
+         "Balance point where false positives = false negatives"],
+        ["False Positive Rate",  f"{float(ctx.get('false_positive_rate', 0.014))*100:.1f}%",
          "Probability of wrongly flagging authentic image"],
-        ["Calibration ECE",      str(ctx.get("calibration_ece", "0.014")),
-         "Expected Calibration Error — lower is better"],
         ["Decision Threshold",   str(ctx.get("decision_threshold", "0.70")),
          "≥ 0.70 → DEEPFAKE  |  ≤ 0.35 → AUTHENTIC"],
     ]

@@ -176,6 +176,7 @@ def get_report(analysis_id: str):
             pdf_bytes = generate_pdf_report_with_metadata(
                 master_report,
                 subject_name=cached["subject_name"],
+                submitting_party=cached["submitting_party"],
                 reviewing_analyst=cached["reviewing_analyst"],
                 image_path=cached["image_path"],
             )
@@ -196,7 +197,8 @@ def get_report(analysis_id: str):
 
 
 def generate_pdf_report_with_metadata(master_report: MasterReport, subject_name: str,
-                                      reviewing_analyst: str, image_path: str) -> bytes:
+                                      submitting_party: str, reviewing_analyst: str,
+                                      image_path: str) -> bytes:
     """
     Generate a complete PDF report with all analysis results and metadata.
     """
@@ -205,6 +207,7 @@ def generate_pdf_report_with_metadata(master_report: MasterReport, subject_name:
         "lead_analyst": LAB_CONFIG["lead_analyst"],
         "reviewing_analyst": reviewing_analyst,
         "subject_name": subject_name,
+        "submitting_party": submitting_party,
         "case_id": master_report.case_id,
         "timestamp": datetime.now().isoformat(),
         "image_path": image_path,
